@@ -31,6 +31,8 @@ dp = Dispatcher()
 all_exceptions = (TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramRetryAfter,
                   TelegramServerError, ClientConnectorError, ClientOSError, asyncio.TimeoutError, InvalidURL,
                   TelegramMigrateToChat)
+                  
+exception_texts_for_del_user = ["bot was blocked", "chat not found"]
 
 
 async def get_streams_data(loop):
@@ -941,7 +943,7 @@ async def process_operation(message):
                         )
                     return s.message_id
             except all_exceptions as e:
-                if ((isinstance(e, TelegramBadRequest) and "chat not found" in str(e)) or
+                if (any((str(e).lower().find(a) != -1 for a in exception_texts_for_del_user)) or
                      isinstance(e, TelegramMigrateToChat)):
                     users_to_delete_queue.append(message.user_id)
                 elif message.operation != "edit" and message not in messages_queue:

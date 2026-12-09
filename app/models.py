@@ -1,5 +1,6 @@
-from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, JSON, ForeignKey
+from sqlalchemy import create_engine, event, Column, Integer, String, Boolean, DateTime, JSON, ForeignKey
 from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+from sqlalchemy.pool import NullPool
 import pytz
 from datetime import datetime
 import orjson
@@ -128,17 +129,28 @@ class Language(Base):
 
 class Database:
     def __init__(self, db_path='./data/bot.db'):
-        self.engine = create_engine(f'sqlite:///{db_path}',
-                                    pool_size=600,
-                                    max_overflow=500,
-                                    pool_timeout=30,
-                                    pool_recycle=18000,
-                                    pool_pre_ping=True,
-                                    connect_args={'timeout': 30},
-                                    json_serializer=lambda obj: orjson.dumps(obj).decode("utf-8",
-                                                                                         errors="ignore"))
+        self.engine = create_engine(
+            f'sqlite:///{db_path}',
+            poolclass=NullPool,
+            query_cache_size=50,
+            connect_args={
+                'timeout': 30,
+                'check_same_thread': False, 
+            },
+            json_serializer=lambda obj: orjson.dumps(obj).decode("utf-8", errors="ignore")
+        )
+
+        @event.listens_for(self.engine, "connect")
+        def set_sqlite_pragma(dbapi_connection, connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA cache_size = -2000")
+            cursor.execute("PRAGMA journal_mode = WAL")
+            cursor.execute("PRAGMA temp_store = FILE")
+            cursor.execute("PRAGMA mmap_size = 0")
+            cursor.close()
+        
         Base.metadata.create_all(self.engine)
-        self.Session = sessionmaker(bind=self.engine)
+        self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
 
     def get_session(self):
         return self.Session()
