@@ -22,8 +22,8 @@ Before you begin, ensure you have the following:
    cd twitch-alerts-bot
    ```
 
-2. **Configure Database Settings:**
-   The bot's configuration (such as the Telegram Bot Token, Twitch API credentials, and other settings) is loaded directly from the `config` table in the database, rather than a `.env` file. Before starting the bot, ensure the database is initialized and the `config` table is populated with the required keys (e.g., `bot_token`, `client_id`, `client_secret`). An empty `.env` file in the `app/` directory might still be required by `docker-compose`.
+2. **Configure the bot:**
+   For a new Docker deployment, copy `app/.env.example` to `app/data/.env` and set `TELEGRAM_BOT_TOKEN`, `TWITCH_CLIENT_ID`, and `TWITCH_CLIENT_SECRET`. `TWITCH_OAUTH` can be left blank; the bot fetches an app token when needed and saves it in the same file. Other settings stay in the `config` table in `app/data/bot.db`. If you are upgrading, see below.
 
 3. **Deploy with Docker Compose:**
    Run the following command to build the image and start the container in the background:
@@ -31,8 +31,17 @@ Before you begin, ensure you have the following:
    docker-compose up -d --build
    ```
 
-4. **Data Persistence:**
-   The SQLite database and logs are stored in the `app/data` folder, which is mounted as a volume in `docker-compose.yml` to ensure data persists across container restarts.
+4. **Data persistence:**
+   Compose mounts `app/data` for the SQLite database, logs, and credentials `.env` file. The bot needs write access to that directory so it can replace `.env` when refreshing the Twitch token. The default `.env` files and the data directory are excluded from Docker builds.
+
+## Upgrading an existing deployment
+
+Stop the old bot before upgrading and keep any database backup private. On startup, the upgraded bot migrates `bot_token` to `TELEGRAM_BOT_TOKEN` along with the three legacy Twitch credentials. It fills only missing or empty `.env` entries, then removes the legacy credential rows from SQLite. If the write fails, startup stops and leaves the rows in place so you can fix the file permissions and retry. The Telegram token is migrated even if the Twitch credentials have already been moved.
+
+- **Docker Compose:** The writable file is `app/data/.env`. If you already configured credentials in the old `app/.env`, move those entries to `app/data/.env` before starting the upgraded container. If all credentials are still in SQLite, no manual copy or empty `.env` is required.
+- **Running Python directly:** The default file is `app/.env`. Set `CREDENTIALS_ENV_FILE` to use a different path (relative paths are resolved from `app/`). The older `TWITCH_ENV_FILE` override still works if `CREDENTIALS_ENV_FILE` is unset.
+
+Non-empty file values take precedence over process environment variables so a refreshed Twitch token remains active on restart. `.env` is ignored by Git. The migration does not remove credentials from older database backups, Git history, or previous container images; rotate any credentials that were exposed there.
 
 ## Stack
 - Python 3.12

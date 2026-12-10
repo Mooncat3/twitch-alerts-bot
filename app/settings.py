@@ -1,11 +1,17 @@
 import logging
+import os
 import pathlib
 import sys
 from pytz import timezone
 from models import *
 import orjson
+from bot_credentials import CREDENTIAL_ENV_KEYS, load_credentials, migrate_credentials, save_twitch_oauth
 
-db = Database()
+APP_DIR = pathlib.Path(__file__).resolve().parent
+DATA_DIR = APP_DIR / "data"
+CREDENTIALS_ENV_FILE = APP_DIR / (os.getenv("CREDENTIALS_ENV_FILE") or os.getenv("TWITCH_ENV_FILE") or ".env")
+db = Database(db_path=DATA_DIR / "bot.db")
+migrate_credentials(db.engine, CREDENTIALS_ENV_FILE)
 
 
 class StreamObject:
@@ -24,12 +30,11 @@ class StreamObject:
 
 
 class AlertObject:
-    def __init__(self, user_id, text, channel_name, change_data, photo_url=None, url_button=None):
+    def __init__(self, user_id, text, channel_name, change_data, url_button=None):
         self.user_id = user_id
         self.text = text
         self.channel_name = channel_name
         self.change_data = change_data
-        self.photo_url = photo_url
         self.log_data = f"{get_user_name(user_id)}: {channel_name} - {change_data}"
         self.url_button = url_button
 
@@ -49,14 +54,19 @@ class MessageObject:
 
 class Config:
     def __init__(self):
-        self.absolute_path = str(pathlib.Path(__file__).parent.resolve())
-        self.data_folder = f"{self.absolute_path}/data"
+        self.absolute_path = str(APP_DIR)
+        self.data_folder = str(DATA_DIR)
+        credentials = load_credentials(CREDENTIALS_ENV_FILE)
+        self.bot_token = credentials["bot_token"]
+        self.oauth = credentials["oauth"]
+        self.client_id = credentials["client_id"]
+        self.client_secret = credentials["client_secret"]
 
         session = db.get_session()
         try:
-            config_data = {row.key: row.value for row in session.query(DBConfig).all()}
+            db_settings = session.query(DBConfig).filter(DBConfig.key.not_in(tuple(CREDENTIAL_ENV_KEYS)))
+            config_data = {row.key: row.value for row in db_settings}
 
-            self.bot_token = config_data.get("bot_token", "")
             self.update_time = int(config_data.get("update_time", 30))
             self.streamers_in_page = int(config_data.get("streamers_in_page", 10))
             self.stream_titles_in_page = int(config_data.get("stream_titles_in_page", 25))
@@ -70,9 +80,6 @@ class Config:
             self.url_stream = config_data.get("url_stream", "https://api.twitch.tv/helix/streams")
             self.url_token = config_data.get("url_token", "https://id.twitch.tv/oauth2/token")
             self.url_videos = config_data.get("url_videos", "https://api.twitch.tv/helix/videos")
-            self.oauth = config_data.get("oauth", "")
-            self.client_id = config_data.get("client_id", "")
-            self.client_secret = config_data.get("client_secret", "")
             self.main_events = config_data.get("main_events", ["in_streamer_list"])
 
             self.logs = config_data.get("logs", "")
@@ -105,6 +112,11 @@ class Config:
             "Authorization": f"Bearer {self.oauth}",
             "Client-Id": self.client_id
         }
+
+    def set_oauth(self, token):
+        save_twitch_oauth(CREDENTIALS_ENV_FILE, token)
+        self.oauth = token
+        self.head["Authorization"] = f"Bearer {token}"
 
     def update_config(self):
         self.__init__()

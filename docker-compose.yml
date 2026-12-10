@@ -8,9 +8,8 @@ services:
     volumes:
       - ./app/data:/app/data
     environment:
-      - TZ=Europe/Moscow
-    env_file:
-      - ./app/.env
+      TZ: Europe/Moscow
+      TWITCH_ENV_FILE: /app/data/.env
     logging:
       driver: "json-file"
       options:

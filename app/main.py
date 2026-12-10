@@ -16,6 +16,7 @@ from aiohttp.client_exceptions import ClientConnectorError, ClientOSError, Inval
 import signal
 from models import *
 import asyncio
+from bot_credentials import CredentialsError
 
 class IPv4OnlyAiohttpSession(AiohttpSession):
     def __init__(self, **kwargs: Any):
@@ -100,12 +101,23 @@ def send_message_to_admins(text, error=False):
 
 
 async def update_oauth_token(session):
-    async with session.post(config.url_token, params=config.params_to_get_oauth) as response:
-        if response.status == 200:
-            logging.info("Changing OAuth...")
-            access_token = await response.json(loads=deserialize_func)
-            change_config("oauth", access_token["access_token"])
-        return response.status == 200
+    async with session.post(config.url_token, data=config.params_to_get_oauth, allow_redirects=False) as response:
+        if response.status != 200:
+            return False
+        try:
+            payload = await response.json(loads=deserialize_func)
+        except (aiohttp.ContentTypeError, ValueError):
+            logging.error("Twitch returned an invalid OAuth response")
+            return False
+
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    try:
+        config.set_oauth(token)
+    except CredentialsError as error:
+        logging.error("%s", error)
+        return False
+    logging.info("Refreshed Twitch OAuth token")
+    return True
 
 
 async def streamers_page(user_id, page, message_id, update_event=True):
@@ -742,9 +754,30 @@ async def updating_streamer_list(loop):
         session.close()
 
 
+async def download_stream_preview(url: str) -> bytes | None:
+    timeout = aiohttp.ClientTimeout(total=5)
+    try:
+        connector = aiohttp.TCPConnector(family=socket.AF_INET)
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with session.get(url, params={"t": get_timestamp_utc()}) as response:
+                if response.status != 200:
+                    logging.warning("Twitch preview download returned HTTP %s; sending text only", response.status)
+                    return None
+                photo = await response.read()
+    except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        logging.warning("Twitch preview download failed (%s); sending text only", type(exc).__name__)
+        return None
+
+    if not photo:
+        logging.warning("Twitch preview download returned an empty body; sending text only")
+        return None
+    return photo
+
+
 async def send_alerts(changes, loop):
     for channel_name, change_data in changes.items():
         stream = streams[channel_name]
+        alerts = []
         session = db.get_session()
         try:
             followers = session.query(UserFollowing).filter(
@@ -787,22 +820,22 @@ async def send_alerts(changes, loop):
                     if answer:
                         url_button = InlineKeyboardButton(text=user_lang["go_to_stream"],
                                                           url=create_channel_url(channel_name))
-                        alert = AlertObject(
-                            user.id,
-                            answer,
-                            channel_name,
-                            change_data,
-                            stream.thumbnail_url,
-                            url_button
-                        )
-                        loop.create_task(send_alert(alert))
+                        alerts.append(AlertObject(user.id, answer, channel_name, change_data, url_button))
         finally:
             session.close()
 
+        if alerts:
+            loop.create_task(send_alert_batch(alerts, stream.thumbnail_url))
 
-async def send_alert(alert):
+
+async def send_alert_batch(alerts, thumbnail_url):
+    photo = await download_stream_preview(thumbnail_url) if thumbnail_url else None
+    await asyncio.gather(*(send_alert(alert, photo) for alert in alerts))
+
+
+async def send_alert(alert, photo):
     markup = InlineKeyboardBuilder([[alert.url_button]]) if alert.url_button is not None else None
-    message_id = await send(alert.user_id, alert.text, photo=alert.photo_url, markup=markup)
+    message_id = await send(alert.user_id, alert.text, photo=photo, markup=markup)
     if message_id is not None:
         update_alerts_count(alert.user_id)
         logging.info(f"Send alert to {alert.log_data}")
@@ -926,10 +959,15 @@ async def process_operation(message):
                         message.operation = "send"
 
                 if message.operation == "send":
-                    if message.photo is not None and message.photo:
+                    photo = message.photo
+                    if isinstance(photo, str) and photo.startswith(("https://", "http://")):
+                        photo = message.photo = await download_stream_preview(photo)
+                    if photo:
+                        if isinstance(photo, bytes):
+                            photo = types.BufferedInputFile(photo, filename="twitch-preview.jpg")
                         s = await bot.send_photo(
                             message.user_id,
-                            message.photo,
+                            photo,
                             caption=text_result,
                             reply_markup=markup,
                             **message.kwargs

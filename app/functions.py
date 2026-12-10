@@ -9,6 +9,7 @@ from settings import *
 from models import *
 import iso8601
 from aiogram import html
+from bot_credentials import CREDENTIAL_ENV_KEYS
 
 
 def delete_several_indexes_from_list(lst, indexes):
@@ -803,6 +804,8 @@ def get_max_pages_of_stream_titles(channel_name, stream_page):
 
 
 def change_config(key, value):
+    if key in CREDENTIAL_ENV_KEYS:
+        raise ValueError("Credentials cannot be written to SQLite config")
     session = db.get_session()
     try:
         config_entry = session.query(DBConfig).filter(DBConfig.key == key).first()
@@ -839,7 +842,6 @@ def add_stream_to_streams(channel_data):
     res = iso8601.parse_date(channel_data["started_at"])
     viewers = channel_data["viewer_count"]
     thumbnail_url = channel_data["thumbnail_url"].replace("{width}", "1280").replace("{height}", "720")
-    thumbnail_url += f"?a={get_timestamp_utc()}"
     game = "Uncategorized" if not game else game
 
     streams.update({
