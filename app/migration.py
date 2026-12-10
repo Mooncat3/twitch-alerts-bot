@@ -54,9 +54,11 @@ def migrate_data():
                 # Миграция подписок пользователя
                 if 'following' in user_data:
                     for channel_name, alert_settings in user_data['following'].items():
+                        if session.get(Streamer, channel_name) is None:
+                            session.add(Streamer(id=channel_name, channel_name=channel_name))
                         following = UserFollowing(
                             user_id=user_id,
-                            channel_name=channel_name,
+                            streamer_id=channel_name,
                             alert_settings=alert_settings
                         )
                         session.merge(following)
@@ -79,6 +81,7 @@ def migrate_data():
         if streamers_info_data:
             for channel_name, streamer_data in streamers_info_data.items():
                 streamer = Streamer(
+                    id=channel_name,
                     channel_name=channel_name,
                     display_name=streamer_data.get('display_name', None),
                     last_seen=datetime.fromtimestamp(
@@ -115,8 +118,10 @@ def migrate_data():
         temp_stream_info_data = load_json(temp_stream_info_path)
         if temp_stream_info_data:
             for channel_name, temp_data in temp_stream_info_data.items():
+                if session.get(Streamer, channel_name) is None:
+                    session.add(Streamer(id=channel_name, channel_name=channel_name))
                 temp_info = TempStreamInfo(
-                    channel_name=channel_name,
+                    streamer_id=channel_name,
                     is_full=bool(temp_data.get("full")),
                     viewers_data={
                         'avg': temp_data.get('viewers', 0),

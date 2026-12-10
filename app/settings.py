@@ -17,7 +17,7 @@ migrate_credentials(db.engine, CREDENTIALS_ENV_FILE)
 class StreamObject:
     def __init__(self, online=False, timestamp_start=0, title="",
                  category="", viewers_str="", viewers_int=0, thumbnail_url="",
-                 stream_id="", user_id=""):
+                 stream_id="", user_id="", user_login=""):
         self.online = online
         self.timestamp_start = timestamp_start
         self.title = title
@@ -27,6 +27,7 @@ class StreamObject:
         self.thumbnail_url = thumbnail_url
         self.stream_id = stream_id
         self.user_id = user_id
+        self.user_login = user_login
 
 
 class AlertObject:
@@ -78,6 +79,7 @@ class Config:
                                                       r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]-(?:[01][0-9]|2[0-3]):[0-5]["
                                                       r"0-9]$")
             self.url_stream = config_data.get("url_stream", "https://api.twitch.tv/helix/streams")
+            self.url_users = config_data.get("url_users", "https://api.twitch.tv/helix/users")
             self.url_token = config_data.get("url_token", "https://id.twitch.tv/oauth2/token")
             self.url_videos = config_data.get("url_videos", "https://api.twitch.tv/helix/videos")
             self.main_events = config_data.get("main_events", ["in_streamer_list"])

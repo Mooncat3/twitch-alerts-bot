@@ -36,12 +36,18 @@ Before you begin, ensure you have the following:
 
 ## Upgrading an existing deployment
 
-Stop the old bot before upgrading and keep any database backup private. On startup, the upgraded bot migrates `bot_token` to `TELEGRAM_BOT_TOKEN` along with the three legacy Twitch credentials. It fills only missing or empty `.env` entries, then removes the legacy credential rows from SQLite. If the write fails, startup stops and leaves the rows in place so you can fix the file permissions and retry. The Telegram token is migrated even if the Twitch credentials have already been moved.
+Stop the old bot and make a private backup of the SQLite database before upgrading. On startup, the upgraded bot migrates `bot_token` to `TELEGRAM_BOT_TOKEN` along with the three legacy Twitch credentials. It fills only missing or empty `.env` entries, then removes the legacy credential rows from SQLite. If the write fails, startup stops and leaves the rows in place so you can fix the file permissions and retry. The Telegram token is migrated even if the Twitch credentials have already been moved.
 
 - **Docker Compose:** The writable file is `app/data/.env`. If you already configured credentials in the old `app/.env`, move those entries to `app/data/.env` before starting the upgraded container. If all credentials are still in SQLite, no manual copy or empty `.env` is required.
 - **Running Python directly:** The default file is `app/.env`. Set `CREDENTIALS_ENV_FILE` to use a different path (relative paths are resolved from `app/`). The older `TWITCH_ENV_FILE` override still works if `CREDENTIALS_ENV_FILE` is unset.
 
 Non-empty file values take precedence over process environment variables so a refreshed Twitch token remains active on restart. `.env` is ignored by Git. The migration does not remove credentials from older database backups, Git history, or previous container images; rotate any credentials that were exposed there.
+
+### Streamer IDs and broadcast history
+
+On startup, the bot upgrades the SQLite streamer schema and uses unambiguous IDs already recorded in past broadcasts. It asks Twitch to resolve new subscriptions and legacy logins without a recorded ID. Unresolved lookups are retried; if the same legacy login has conflicting historical IDs, the bot keeps the subscription without guessing which account it belongs to. Live polling uses Twitch user IDs. The bot updates login and display names from live responses and checks followed accounts by ID every five minutes, including accounts that are offline.
+
+Subscriptions stay with the same account when its login changes. The history browser combines broadcasts across old logins by Twitch ID and displays each broadcast's recorded login. Older broadcasts without a Twitch ID are preserved but aren't shown under an account, since a login alone may have been reused.
 
 ## Stack
 - Python 3.12

@@ -5,6 +5,8 @@ import pytz
 from datetime import datetime
 import orjson
 
+from streamer_schema import migrate_streamer_schema
+
 Base = declarative_base()
 
 
@@ -36,7 +38,7 @@ class UserFollowing(Base):
 
     id = Column(Integer, primary_key=True)
     user_id = Column(String, ForeignKey('users.id'))
-    channel_name = Column(String)
+    streamer_id = Column(String)
     alert_settings = Column(Integer, default=2)  # Binary flags for alert types
 
     user = relationship("User", back_populates="following")
@@ -56,11 +58,12 @@ class UserEvent(Base):
 class Streamer(Base):
     __tablename__ = 'streamers'
 
-    channel_name = Column(String, primary_key=True)
+    id = Column(String, primary_key=True)  # Stable local key, including for unresolved legacy rows
+    channel_name = Column(String, index=True)  # Current Twitch login
+    user_id = Column(String, unique=True, index=True)  # Permanent Twitch account ID
     display_name = Column(String)
     last_seen = Column(DateTime)
 
-    past_broadcasts = relationship("PastBroadcast", back_populates="streamer")
     temp_info = relationship("TempStreamInfo", back_populates="streamer")
 
 
@@ -68,26 +71,26 @@ class PastBroadcast(Base):
     __tablename__ = 'past_broadcasts'
 
     id = Column(Integer, primary_key=True)
-    channel_name = Column(String, ForeignKey('streamers.channel_name'))
+    channel_name = Column(String)  # Login at the time of this broadcast, not a foreign key
     start_time = Column(DateTime)
     end_time = Column(DateTime)
     is_full = Column(Boolean)
     stream_id = Column(String)
-    user_id = Column(String)
+    user_id = Column(String, index=True)
     avg_viewers = Column(Integer)
     max_viewers = Column(Integer)
     vod_id = Column(String)
     title_history = Column(JSON)  # List of titles
     category_history = Column(JSON)  # List of {"category": timestamp}
 
-    streamer = relationship("Streamer", back_populates="past_broadcasts")
-
 
 class TempStreamInfo(Base):
     __tablename__ = 'temp_stream_info'
 
     id = Column(Integer, primary_key=True)
-    channel_name = Column(String, ForeignKey('streamers.channel_name'))
+    streamer_id = Column(String, ForeignKey('streamers.id'))
+    stream_id = Column(String)  # Twitch broadcast ID, to separate broadcasts across restarts
+    user_login = Column(String)  # Snapshot for this broadcast, independent of the current channel name
     is_full = Column(Boolean)
     viewers_data = Column(JSON)  # {avg: float, count: int, max: int}
     title_history = Column(JSON)  # List of titles
@@ -150,6 +153,8 @@ class Database:
             cursor.close()
         
         Base.metadata.create_all(self.engine)
+        with self.engine.begin() as connection:
+            migrate_streamer_schema(connection.exec_driver_sql)
         self.Session = sessionmaker(bind=self.engine, expire_on_commit=False)
 
     def get_session(self):
