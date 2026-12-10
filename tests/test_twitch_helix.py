@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, call
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
-from twitch_helix import fetch_live_streams, fetch_users_by_id, resolve_user_logins
+from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
 
 
 class HelixTests(unittest.IsolatedAsyncioTestCase):
@@ -19,13 +19,16 @@ class HelixTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual([record["user_id"] for record in records], ["1", "101"])
 
-    async def test_user_lookup_uses_id_except_when_resolving_logins(self):
+    async def test_unknown_ids_use_login_filters_on_streams_not_users(self):
         request = AsyncMock(return_value=[])
-        await fetch_users_by_id(request, "users", ["42"])
-        await resolve_user_logins(request, "users", ["new_subscription"])
+        logins = [f"channel_{n}" for n in range(101)]
+        await fetch_live_streams_by_login(request, "streams", logins + [logins[0]])
         await fetch_live_streams(request, "streams", [])
+        await fetch_live_streams_by_login(request, "streams", [])
+        await fetch_users_by_id(request, "users", ["42"])
 
         self.assertEqual(request.await_args_list, [
+            call("streams", {"user_login": logins[:100], "first": 100, "type": "live"}),
+            call("streams", {"user_login": logins[100:], "first": 1, "type": "live"}),
             call("users", {"id": ["42"]}),
-            call("users", {"login": ["new_subscription"]}),
         ])

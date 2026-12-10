@@ -17,10 +17,9 @@ async def fetch_live_streams(request, url, user_ids):
     return await _fetch_batches(request, url, "user_id", user_ids, live=True)
 
 
+async def fetch_live_streams_by_login(request, url, logins):
+    return await _fetch_batches(request, url, "user_login", logins, live=True)
+
+
 async def fetch_users_by_id(request, url, user_ids):
     return await _fetch_batches(request, url, "id", user_ids)
-
-
-async def resolve_user_logins(request, url, logins):
-    # Used only to establish identities for user input and legacy rows without an ID.
-    return await _fetch_batches(request, url, "login", logins)

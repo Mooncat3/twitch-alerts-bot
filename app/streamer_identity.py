@@ -1,65 +1,96 @@
-"""Persist Twitch identities separately from the bot's stable subscription keys."""
+"""Persist Twitch identities without discarding legacy streamer records."""
 
-from sqlalchemy import or_, select
+from secrets import token_urlsafe
 
+from sqlalchemy import or_
+
+from broadcast_history import group_broadcasts
 from models import PastBroadcast, Streamer, UserFollowing
-from streamer_schema import merge_streamer_alias
+from streamer_schema import PENDING_STREAMER_PREFIX
+from streamer_view import apply_streamer_name, current_streamer_groups, notification_groups
 
 
-def legacy_login_candidates(session):
-    # Startup has already used unambiguous history. Don't guess when a login has conflicting prior IDs.
-    recorded_identity = select(PastBroadcast.id).where(
-        PastBroadcast.channel_name.collate("NOCASE") == Streamer.channel_name,
-        PastBroadcast.user_id.is_not(None), PastBroadcast.user_id != "",
-    ).correlate(Streamer).exists()
-    return session.query(Streamer).filter(
-        Streamer.user_id.is_(None), Streamer.channel_name.is_not(None), ~recorded_identity,
-    )
-
-
-def register_resolved_streamer(session, user):
-    """Use a Helix Users result from a login lookup to create or resolve a streamer."""
-    twitch_id, login = user["id"], user["login"]
-    streamer = session.query(Streamer).filter_by(user_id=twitch_id).one_or_none()
-    aliases = legacy_login_candidates(session).filter(
+def find_streamer_for_login(session, login):
+    matches = session.query(Streamer).filter(
         Streamer.channel_name.collate("NOCASE") == login,
+        Streamer.login_current.is_not(False),
     ).order_by(Streamer.id).all()
-    if streamer is None:
-        streamer = aliases.pop(0) if aliases else Streamer(id=f"twitch:{twitch_id}")
-        session.add(streamer)
-    for alias in aliases:
-        merge_streamer_alias(session.connection().exec_driver_sql, alias.id, streamer.id)
-
-    streamer.user_id = twitch_id
-    sync_streamer_profiles(session, [(twitch_id, login, user["display_name"])])
-    return streamer
+    known = {streamer.user_id: streamer for streamer in matches if streamer.user_id}
+    if len(known) == 1:
+        return next(iter(known.values()))
+    return next((streamer for streamer in matches if not streamer.user_id), None)
 
 
-def sync_streamer_profiles(session, profiles, *, checked_ids=()):
-    """Refresh current logins and suppress links that would lead to another account."""
-    by_id = {twitch_id: (login, display_name) for twitch_id, login, display_name in profiles}
-    by_login = {login.lower(): twitch_id for twitch_id, (login, _) in by_id.items()}
-    checked = set(checked_ids).union(by_id)
-    if not checked:
+def new_streamer_for_login(login):
+    # Keep new subscriptions out of the legacy history backfill, even across restarts.
+    return Streamer(id=f"{PENDING_STREAMER_PREFIX}{token_urlsafe(12)}", channel_name=login)
+
+
+def learn_live_streamer_ids(session, matches):
+    """Bind the requested local login only after a matching live stream is returned."""
+    for streamer_id, twitch_id, login in matches:
+        streamer = session.get(Streamer, streamer_id)
+        if (streamer and not streamer.user_id and streamer.channel_name and twitch_id
+                and streamer.channel_name.lower() == login.lower()):
+            streamer.user_id = twitch_id
+
+
+def sync_streamer_profiles(session, profiles):
+    """Update observed accounts only; a missing profile never rewrites stored data."""
+    by_id = {twitch_id: (login, display) for twitch_id, login, display in profiles if twitch_id and login}
+    if not by_id:
         return
-    affected = session.query(Streamer).filter(Streamer.user_id.is_not(None), or_(
-        Streamer.user_id.in_(checked), Streamer.channel_name.collate("NOCASE").in_(tuple(by_login)),
+    by_login = {login.lower(): twitch_id for twitch_id, (login, _) in by_id.items()}
+    affected = session.query(Streamer).filter(Streamer.user_id.is_not(None), Streamer.user_id != "", or_(
+        Streamer.user_id.in_(tuple(by_id)), Streamer.channel_name.collate("NOCASE").in_(tuple(by_login)),
     ))
     for streamer in affected:
         if streamer.user_id in by_id:
-            login, display_name = by_id[streamer.user_id]
-            streamer.display_name = display_name
-            streamer.channel_name = login if by_login[login.lower()] == streamer.user_id else None
-        elif streamer.channel_name:
-            streamer.display_name = streamer.display_name or streamer.channel_name
-            streamer.channel_name = None
+            login, display = by_id[streamer.user_id]
+            apply_streamer_name(streamer, login, display)
+            streamer.login_current = by_login[login.lower()] == streamer.user_id
+        else:
+            # Retain the name on its old record, but don't link to another account.
+            streamer.login_current = False
 
 
-def followed_streamers(session):
-    return session.query(Streamer).join(UserFollowing, UserFollowing.streamer_id == Streamer.id).distinct().all()
+def followed_streamers(session, user_id=None):
+    query = session.query(Streamer).join(UserFollowing, UserFollowing.streamer_id == Streamer.id)
+    if user_id is not None:
+        query = query.filter(UserFollowing.user_id == user_id)
+    return query.distinct().all()
 
 
-def broadcast_history(session, streamer_id):
-    return session.query(PastBroadcast).join(Streamer, PastBroadcast.user_id == Streamer.user_id).filter(
-        Streamer.id == streamer_id,
+def current_streamer_groups_for_user(session, user_id=None):
+    followed = followed_streamers(session, user_id)
+    if not followed:
+        return []
+    known = session.query(Streamer).filter(Streamer.user_id.is_not(None), Streamer.user_id != "").all()
+    return current_streamer_groups(followed, known)
+
+
+def related_streamer_profiles(session, streamers):
+    twitch_ids = {streamer.user_id for streamer in streamers if streamer.user_id}
+    if not twitch_ids:
+        return []
+    return session.query(Streamer).filter(Streamer.user_id.in_(tuple(twitch_ids))).order_by(Streamer.id).all()
+
+
+def notification_groups_for_user(session, user_id):
+    follows = session.query(Streamer, UserFollowing).select_from(Streamer).join(
+        UserFollowing, UserFollowing.streamer_id == Streamer.id,
     )
+    return notification_groups(follows.filter(UserFollowing.user_id == user_id).order_by(UserFollowing.id))
+
+
+def history_groups_for_user(session, user_id):
+    streamers = followed_streamers(session, user_id)
+    twitch_ids = {streamer.user_id for streamer in streamers if streamer.user_id}
+    if not twitch_ids:
+        return []
+    # Fetch just enough data to group and paginate; load the full row only when opened.
+    records = session.query(
+        PastBroadcast.id, PastBroadcast.user_id, PastBroadcast.channel_name, PastBroadcast.display_name,
+        PastBroadcast.stream_id, PastBroadcast.account_history,
+    ).filter(PastBroadcast.user_id.in_(tuple(twitch_ids))).order_by(PastBroadcast.start_time, PastBroadcast.id)
+    return group_broadcasts(streamers, records, related_profiles=related_streamer_profiles(session, streamers))

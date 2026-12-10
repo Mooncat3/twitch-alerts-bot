@@ -17,7 +17,7 @@ migrate_credentials(db.engine, CREDENTIALS_ENV_FILE)
 class StreamObject:
     def __init__(self, online=False, timestamp_start=0, title="",
                  category="", viewers_str="", viewers_int=0, thumbnail_url="",
-                 stream_id="", user_id="", user_login=""):
+                 stream_id="", user_id="", user_login="", user_display_name=None):
         self.online = online
         self.timestamp_start = timestamp_start
         self.title = title
@@ -28,6 +28,8 @@ class StreamObject:
         self.stream_id = stream_id
         self.user_id = user_id
         self.user_login = user_login
+        self.user_display_name = user_display_name
+        self.tracking_streamer_ids = ()
 
 
 class AlertObject:

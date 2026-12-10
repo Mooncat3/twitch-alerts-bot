@@ -7,7 +7,8 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from models import Database, PastBroadcast, Streamer, User, UserFollowing
 from streamer_identity import (
-    broadcast_history, followed_streamers, legacy_login_candidates, register_resolved_streamer, sync_streamer_profiles,
+    find_streamer_for_login, followed_streamers, history_groups_for_user, learn_live_streamer_ids,
+    new_streamer_for_login, sync_streamer_profiles,
 )
 
 
@@ -19,9 +20,10 @@ class StreamerIdentityTests(unittest.TestCase):
         self.addCleanup(self.db.engine.dispose)
 
     def test_rename_keeps_subscriptions_and_all_history_linked_by_id(self):
+        seen = datetime(2025, 1, 2)
         with self.db.get_session() as session:
             session.add_all([
-                Streamer(id="original", channel_name="second_login", user_id="42"),
+                Streamer(id="original", channel_name="second_login", display_name="SecondName", user_id="42", last_seen=seen),
                 User(id="chat", reg_date=datetime(2025, 1, 1)),
                 UserFollowing(user_id="chat", streamer_id="original", alert_settings=5),
                 PastBroadcast(id=1, channel_name="first_login", user_id="42"),
@@ -36,61 +38,53 @@ class StreamerIdentityTests(unittest.TestCase):
             (streamer,) = followed_streamers(session)
             self.assertEqual((streamer.id, streamer.user_id, streamer.channel_name, streamer.display_name),
                              ("original", "42", "current_login", "Current_Login"))
+            self.assertEqual((streamer.previous_logins, streamer.last_seen), (["second_login"], seen))
+            self.assertEqual(streamer.previous_display_names, {"second_login": "SecondName"})
             self.assertEqual(session.query(UserFollowing).one().alert_settings, 5)
-            self.assertEqual([row.channel_name for row in broadcast_history(session, "original").order_by(PastBroadcast.id)],
-                             ["first_login", "second_login"])
+            self.assertEqual({group.label: group.broadcast_ids for group in history_groups_for_user(session, "chat")},
+                             {"first_login": (1,), "SecondName (second_login)": (2,)})
+            self.assertEqual(history_groups_for_user(session, "other_chat"), [])
             self.assertEqual(session.get(PastBroadcast, 3).channel_name, "first_login")
 
-    def test_new_subscription_never_reuses_another_accounts_identity(self):
+    def test_pending_login_learns_from_matching_live_response_and_keeps_all_aliases(self):
+        seen = datetime(2025, 1, 2)
         with self.db.get_session() as session:
-            session.add(Streamer(id="former_owner", channel_name="reused", user_id="42"))
+            pending = new_streamer_for_login("new_login")
+            session.add_all([pending, Streamer(id="old", channel_name="old_login", user_id="42", last_seen=seen)])
             session.commit()
 
-            new = register_resolved_streamer(session, {"id": "99", "login": "reused", "display_name": "Reused"})
+            self.assertIsNone(pending.user_id)
+            self.assertEqual(find_streamer_for_login(session, "New_Login").id, pending.id)
+            learn_live_streamer_ids(session, [(pending.id, "99", "wrong_login")])
+            self.assertIsNone(pending.user_id)
+            learn_live_streamer_ids(session, [(pending.id, "42", "new_login")])
+            sync_streamer_profiles(session, [("42", "new_login", "New_Login")])
             session.commit()
 
-            self.assertNotEqual(new.id, "former_owner")
-            self.assertEqual((new.user_id, new.channel_name), ("99", "reused"))
-            former_owner = session.get(Streamer, "former_owner")
-            self.assertEqual(former_owner.user_id, "42")
-            self.assertIsNone(former_owner.channel_name)
-            self.assertEqual(former_owner.display_name, "reused")
+            self.assertEqual(pending.user_id, "42")
+            old = session.get(Streamer, "old")
+            self.assertEqual((old.channel_name, old.previous_logins, old.last_seen), ("new_login", ["old_login"], seen))
+            self.assertEqual(session.query(Streamer).count(), 2)
 
-    def test_does_not_reassign_legacy_follows_with_conflicting_history(self):
+    def test_empty_lookup_leaves_known_login_and_last_seen_untouched(self):
+        seen = datetime(2025, 1, 2)
         with self.db.get_session() as session:
-            session.add_all([
-                Streamer(id="Reused", channel_name="Reused"),
-                UserFollowing(user_id="chat", streamer_id="Reused"),
-                PastBroadcast(channel_name="reused", user_id="42"),
-                PastBroadcast(channel_name="reused", user_id="99"),
-            ])
+            streamer = Streamer(id="missing", channel_name="old_login", display_name="Old_Login",
+                                user_id="42", last_seen=seen)
+            session.add(streamer)
             session.commit()
-
-            self.assertEqual(legacy_login_candidates(session).all(), [])
-            registered = register_resolved_streamer(session, {"id": "99", "login": "reused", "display_name": "Reused"})
+            sync_streamer_profiles(session, [])
             session.commit()
+            self.assertEqual((streamer.channel_name, streamer.display_name, streamer.last_seen),
+                             ("old_login", "Old_Login", seen))
 
-            self.assertNotEqual(registered.id, "Reused")
-            self.assertIsNone(session.get(Streamer, "Reused").user_id)
-            self.assertEqual(session.query(UserFollowing).one().streamer_id, "Reused")
-
-    def test_legacy_login_resolution_matches_case_insensitively(self):
+    def test_recycled_login_never_erases_former_owners_name_or_id(self):
         with self.db.get_session() as session:
-            session.add(Streamer(id="Old_Name", channel_name="Old_Name"))
+            former = Streamer(id="former", channel_name="reused", user_id="42")
+            current = Streamer(id="current", channel_name="another_login", user_id="99")
+            session.add_all([former, current])
             session.commit()
-            streamer = register_resolved_streamer(session, {"id": "42", "login": "old_name", "display_name": "Old_Name"})
+            sync_streamer_profiles(session, [("99", "reused", "Reused")])
             session.commit()
-
-            self.assertEqual((streamer.id, streamer.channel_name, streamer.user_id), ("Old_Name", "old_name", "42"))
-            self.assertEqual(session.query(Streamer).count(), 1)
-
-    def test_a_missing_profile_keeps_the_last_display_name_but_not_the_link(self):
-        with self.db.get_session() as session:
-            session.add(Streamer(id="gone", channel_name="old_login", display_name="Old_Login", user_id="42"))
-            session.commit()
-            sync_streamer_profiles(session, [], checked_ids=["42"])
-            session.commit()
-
-            streamer = session.get(Streamer, "gone")
-            self.assertIsNone(streamer.channel_name)
-            self.assertEqual((streamer.display_name, streamer.user_id), ("Old_Login", "42"))
+            self.assertEqual((former.channel_name, former.user_id, former.login_current), ("reused", "42", False))
+            self.assertEqual(find_streamer_for_login(session, "reused").id, current.id)

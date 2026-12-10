@@ -1,6 +1,6 @@
 import socket
-from dataclasses import dataclass
 from functools import partial
+from math import ceil
 from typing import Any
 from uuid import uuid4
 from aiogram.client.session.aiohttp import AiohttpSession
@@ -19,8 +19,8 @@ import signal
 from models import *
 import asyncio
 from bot_credentials import CredentialsError
-from streamer_identity import legacy_login_candidates, sync_streamer_profiles
-from twitch_helix import fetch_live_streams, fetch_users_by_id, resolve_user_logins
+from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles
+from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
 
 class IPv4OnlyAiohttpSession(AiohttpSession):
     def __init__(self, **kwargs: Any):
@@ -66,48 +66,56 @@ async def request_helix(session, url, params):
 
 
 async def refresh_streamer_profiles(request):
-    with db.get_session() as session:
-        logins = filter_channels(streamer.channel_name.lower() for streamer in legacy_login_candidates(session))
-    try:
-        users = await resolve_user_logins(request, config.url_users, logins)
-    except TwitchRequestError as error:
-        logging.warning("Could not resolve legacy Twitch logins: %s", error)
-        users = []
-    if users:
-        with db.get_session() as session:
-            for user in users:
-                register_resolved_streamer(session, user)
-            session.commit()
-
     ids = [streamer.user_id for streamer in get_followed_streamers() if streamer.user_id]
-    if ids:
-        profiles = await fetch_users_by_id(request, config.url_users, ids)
-        with db.get_session() as session:
-            sync_streamer_profiles(
-                session, ((user["id"], user["login"], user["display_name"]) for user in profiles), checked_ids=ids,
-            )
-            session.commit()
-
-
-async def fetch_stream_snapshot(request, followed):
-    targets = {streamer.user_id: streamer for streamer in followed if streamer.user_id}
-    current = {streamer.id: StreamObject() for streamer in targets.values()}
-    profiles = []
-    for data in await fetch_live_streams(request, config.url_stream, targets):
-        streamer = targets.get(data["user_id"])
-        if streamer is None:
-            continue
-        stream = stream_from_twitch(data)
-        previous = streams.get(streamer.id)
-        if previous and previous.stream_id == stream.stream_id:
-            # Retain the first observed login for this broadcast's eventual archive row.
-            stream.user_login = previous.user_login
-        current[streamer.id] = stream
-        login, display = data["user_login"], data["user_name"]
-        if (login, display) != (streamer.channel_name, streamer.display_name):
-            profiles.append((streamer.user_id, login, display))
+    profiles = await fetch_users_by_id(request, config.url_users, ids)
     if profiles:
         with db.get_session() as session:
+            sync_streamer_profiles(session, ((user["id"], user["login"], user.get("display_name")) for user in profiles))
+            session.commit()
+
+
+async def fetch_stream_snapshot(request, groups):
+    by_id = {group.profile.user_id: group for group in groups if group.profile.user_id}
+    by_login = {group.profile.channel_name.lower(): group for group in groups if not group.profile.user_id}
+    by_login = {login: by_login[login] for login in filter_channels(by_login)}
+
+    live_by_id = await fetch_live_streams(request, config.url_stream, by_id)
+    live_by_login = await fetch_live_streams_by_login(request, config.url_stream, by_login)
+    current = {group.profile.id: StreamObject(user_id=group.profile.user_id or "") for group in groups}
+    archive_names = {(stream.user_id, stream.stream_id): (stream.user_login, stream.user_display_name)
+                     for stream in streams.values() if stream.online}
+    learned_ids, profiles = [], []
+    live = {}
+    for field, targets, records in (("user_id", by_id, live_by_id), ("user_login", by_login, live_by_login)):
+        for data in records:
+            key = data[field] if field == "user_id" else data[field].lower()
+            matched = targets.get(key)
+            if not matched:
+                continue
+            twitch_id, login = data["user_id"], data["user_login"]
+            profiles.append((twitch_id, login, data.get("user_name")))
+            if field == "user_login":
+                learned_ids.extend((streamer_id, twitch_id, login) for streamer_id in matched.streamer_ids)
+            current.pop(matched.profile.id, None)
+            group = by_id.get(twitch_id, matched)
+            # A newly resolved login may already have been fetched by ID this cycle.
+            _, _, tracking_ids = live.setdefault(twitch_id, (group, data, set(group.streamer_ids)))
+            tracking_ids.update(matched.streamer_ids)
+
+    for twitch_id, (group, data, tracking_ids) in live.items():
+        stream = stream_from_twitch(data)
+        stream.tracking_streamer_ids = tuple(sorted(tracking_ids))
+        saved = archive_names.get((twitch_id, stream.stream_id))
+        if saved:
+            saved_login, saved_display = saved
+            stream.user_display_name = saved_display or display_name_for_login(
+                saved_login, stream.user_login, stream.user_display_name,
+            )
+            stream.user_login = saved_login
+        current[group.profile.id] = stream
+    if profiles:
+        with db.get_session() as session:
+            learn_live_streamer_ids(session, learned_ids)
             sync_streamer_profiles(session, profiles)
             session.commit()
     return current
@@ -130,8 +138,8 @@ async def get_streams_data(loop):
                     logging.warning("Could not refresh Twitch profiles: %s", error)
 
             try:
-                followed = get_followed_streamers()
-                current = await fetch_stream_snapshot(request, followed)
+                groups = get_current_streamer_groups()
+                current = await fetch_stream_snapshot(request, groups)
             except TwitchRequestError as error:
                 logging.warning("Could not fetch Twitch streams: %s", error)
             else:
@@ -139,7 +147,7 @@ async def get_streams_data(loop):
                 streams.clear()
                 streams.update(current)
                 changes = check_changes(streams_past)
-                update_last_seen_nicknames(streams_past, {streamer.id for streamer in followed})
+                update_last_seen_nicknames(streams_past)
                 update_category_history(streams_past, changes)
                 loop.create_task(send_alerts(changes, loop))
 
@@ -185,7 +193,8 @@ async def update_oauth_token(session):
 
 async def streamers_page(user_id, page, message_id, update_event=True):
     user_lang = get_user_lang(user_id)
-    max_pages = get_user_max_pages(user_id)
+    entries = get_main_list_entries(user_id)
+    max_pages = number_to_max_page(len(entries))
     page = limit_page(page, max_pages)
     if update_event:
         add_event_to_user(user_id, "in_streamer_list", page, message_id)
@@ -206,11 +215,11 @@ async def streamers_page(user_id, page, message_id, update_event=True):
     paginator.add_after(b1, b2)
     paginator.add_after(b3)
 
-    if get_number_of_user_streamers(user_id) == 0:
+    if not entries:
         text = f"{user_lang['empty_list']} {user_lang['please_add_streamers']}"
     else:
-        len_list = f"{get_number_of_user_streamers(user_id)} / {config.streamers_limit_by_user}"
-        result_list = create_user_list(user_id, page)
+        len_list = f"{len(entries)} / {config.streamers_limit_by_user}"
+        result_list = create_user_list(user_id, page, entries=entries)
         result = f"{user_lang['show_list_of_streamers'].format(len_list)}\n{''.join(result_list)}"
         text = add_last_update(result, user_id, user_lang)
     return await edit(user_id, text, paginator, message_id=message_id)
@@ -218,44 +227,44 @@ async def streamers_page(user_id, page, message_id, update_event=True):
 
 async def delete_streamers(user_id, page, message_id):
     user_lang = get_user_lang(user_id)
-    max_pages = get_user_max_pages(user_id)
+    groups = get_current_streamer_groups(user_id)
+    if not groups:
+        await edit(user_id, user_lang["empty_list"], back_markup(user_lang), message_id=message_id)
+        return
+
+    max_pages = number_to_max_page(len(groups))
     page = limit_page(page, max_pages)
-
-    result_list = [InlineKeyboardButton(text=f"❌ {prettier_nicknames(elem)}", callback_data=f"delete|{elem}|{page}")
-                   for elem in get_user_list(user_id, page)]
-
     paginator = InlineKeyboardPaginator(
         page_count=max_pages,
         current_page=page,
         data_pattern="delete_streamers|{page}")
-    for element in result_list:
-        paginator.add_before(element)
+    for group in get_page(groups, page):
+        profile = group.profile
+        paginator.add_before(InlineKeyboardButton(text=f"❌ {streamer_label(profile)}",
+                                                  callback_data=f"delete|{profile.id}|{page}"))
     paginator.add_after(create_back(user_lang))
-
     await edit(user_id, user_lang["delete_nicknames"], paginator, message_id=message_id)
 
 
 async def edit_alerts(user_id, page, message_id):
     user_lang = get_user_lang(user_id)
-
-    if get_number_of_user_streamers(user_id) == 0:
+    groups = get_notification_groups(user_id)
+    if not groups:
         await edit(user_id, f"{user_lang['empty_list']} {user_lang['please_add_streamers']}",
                    back_markup(user_lang), message_id=message_id)
-    else:
-        max_pages = get_user_max_pages(user_id)
-        page = limit_page(page, max_pages)
-        result_list = create_edit_buttons(user_id, page)
+        return
 
-        paginator = InlineKeyboardPaginator(
-            page_count=max_pages,
-            current_page=page,
-            data_pattern="edit_alerts|{page}")
-        for element in result_list:
-            paginator.add_before(*element)
-        paginator.add_after(create_back(user_lang, settings=True))
-        paginator.add_after(create_back(user_lang))
-
-        await edit(user_id, user_lang["edit_alerts"], paginator, message_id=message_id)
+    max_pages = number_to_max_page(len(groups))
+    page = limit_page(page, max_pages)
+    paginator = InlineKeyboardPaginator(
+        page_count=max_pages,
+        current_page=page,
+        data_pattern="edit_alerts|{page}")
+    for row in create_edit_buttons(groups, page, user_lang):
+        paginator.add_before(*row)
+    paginator.add_after(create_back(user_lang, settings=True))
+    paginator.add_after(create_back(user_lang))
+    await edit(user_id, user_lang["edit_alerts"], paginator, message_id=message_id)
 
 
 async def users_info(user_id, page=1, message_id=None):
@@ -311,45 +320,26 @@ async def open_settings(user_id, message_id):
 
 
 async def process_delete_commands(user_id, command, args, message_id):
+    page = int(args[-1])
     if command == "delete":
-        session = db.get_session()
-        try:
-            streamer_id = args[0]
-            user = session.query(User).filter(User.id == user_id).first()
-            if user:
-                following = session.query(UserFollowing).filter(
-                    UserFollowing.user_id == user_id,
-                    UserFollowing.streamer_id == streamer_id
-                ).first()
-                if following:
-                    session.delete(following)
+        with db.get_session() as session:
+            for group in current_streamer_groups_for_user(session, user_id):
+                if args[0] in group.streamer_ids:
+                    session.query(UserFollowing).filter(
+                        UserFollowing.user_id == user_id, UserFollowing.streamer_id.in_(group.streamer_ids),
+                    ).delete(synchronize_session=False)
                     session.commit()
-        finally:
-            session.close()
-        args[0] = limit_page(int(args[1]), get_user_max_pages(user_id))
-
-    if get_number_of_user_streamers(user_id) == 0:
-        user_lang = get_user_lang(user_id)
-        await edit(user_id, user_lang["empty_list"], back_markup(user_lang), message_id=message_id)
-    else:
-        await delete_streamers(user_id, int(args[0]), message_id)
+                    break
+    await delete_streamers(user_id, page, message_id)
 
 
 async def edit_alert(user_id, streamer_id, index, page, message_id):
-    session = db.get_session()
-    try:
-        following = session.query(UserFollowing).filter(
-            UserFollowing.user_id == user_id,
-            UserFollowing.streamer_id == streamer_id
-        ).first()
-
-        if following:
-            user_bin_list = bin_to_list(following.alert_settings)
-            user_bin_list[index] = 0 if user_bin_list[index] else 1
-            following.alert_settings = list_to_bin(user_bin_list)
-            session.commit()
-    finally:
-        session.close()
+    with db.get_session() as session:
+        for group in notification_groups_for_user(session, user_id):
+            if any(follow.streamer_id == streamer_id for follow in group.follows):
+                if group.toggle(index, len(bin_to_list(group.alert_settings))):
+                    session.commit()
+                break
     await edit_alerts(user_id, page, message_id)
 
 
@@ -423,116 +413,99 @@ async def process_command(command, args, user_id, message_id):
             await stream_titles(user_id, args[0], int(args[1]), int(args[2]), int(args[3]), message_id)
 
 
-async def stream_titles(user_id, streamer_id, main_page, stream_page, titles_page, message_id):
+async def stream_titles(user_id, history_key, main_page, stream_page, titles_page, message_id):
+    group = get_broadcast_group(user_id, history_key)
+    stream_info = get_past_broadcast(group, stream_page)
+    if stream_info is None:
+        return await choose_past_broadcast(user_id, main_page, message_id)
+
     user_lang = get_user_lang(user_id)
-    max_pages = get_max_pages_of_stream_titles(streamer_id, stream_page)
+    titles = stream_info.title_history or ["No data"]
+    max_pages = ceil(len(titles) / config.stream_titles_in_page)
     titles_page = limit_page(titles_page, max_pages)
-    title_history = "\n\n".join(get_stream_titles_list(streamer_id, stream_page, titles_page))
+    title_history = "\n\n".join(get_page(titles, titles_page, config.stream_titles_in_page))
 
     paginator = InlineKeyboardPaginator(
         page_count=max_pages,
         current_page=titles_page,
-        data_pattern=f"stream_titles|{streamer_id}|{main_page}|{stream_page}|" + "{page}")
+        data_pattern=f"stream_titles|{history_key}|{main_page}|{stream_page}|" + "{page}")
     paginator.add_after(InlineKeyboardButton(text=f"⬅️ {user_lang['return_to_list']}",
-                                             callback_data=f"past_broadcasts"
-                                                           f"|{streamer_id}|{main_page}|{stream_page}"))
+                                             callback_data=f"past_broadcasts|{history_key}|{main_page}|{stream_page}"))
     paginator.add_after(create_back(user_lang))
 
     await edit(user_id, title_history, paginator, message_id=message_id)
 
 
-async def process_search_vod(user_id, streamer_id, main_page, stream_page, message_id):
-    stream_info = get_past_broadcasts(streamer_id, stream_page - 1)
+async def process_search_vod(user_id, history_key, main_page, stream_page, message_id):
+    stream_info = get_past_broadcast(get_broadcast_group(user_id, history_key), stream_page)
     if stream_info is not None:
         await search_vod(stream_info)
-    await open_past_broadcasts(user_id, streamer_id, main_page, stream_page, message_id)
+    await open_past_broadcasts(user_id, history_key, main_page, stream_page, message_id)
 
 
 async def choose_past_broadcast(user_id, page, message_id):
     user_lang = get_user_lang(user_id)
-    session = db.get_session()
-    try:
-        user = session.query(User).filter(User.id == user_id).first()
-        if not user:
-            return
+    groups = get_broadcast_groups(user_id)
+    if not groups:
+        await edit(user_id, user_lang["empty_list"], back_markup(user_lang), message_id=message_id)
+        return
 
-        number = sum(past_broadcasts_condition(f.streamer_id) for f in user.following)
+    max_pages = number_to_max_page(len(groups))
+    page = limit_page(page, max_pages)
+    paginator = InlineKeyboardPaginator(
+        page_count=max_pages,
+        current_page=page,
+        data_pattern="choose_past_broadcast|{page}")
+    for element in create_past_broadcasts_list(groups, page):
+        paginator.add_before(element)
+    paginator.add_after(create_back(user_lang))
 
-        if number == 0:
-            await edit(user_id, user_lang["empty_list"], back_markup(user_lang), message_id=message_id)
-        else:
-            max_pages = number_to_max_page(number)
-            page = limit_page(page, max_pages)
-            result_list = create_past_broadcasts_list(user_id, page)
-
-            paginator = InlineKeyboardPaginator(
-                page_count=max_pages,
-                current_page=page,
-                data_pattern="choose_past_broadcast|{page}")
-            for element in result_list:
-                paginator.add_before(element)
-            paginator.add_after(create_back(user_lang))
-
-            await edit(user_id, user_lang["past_broadcasts_select"], paginator, message_id=message_id)
-    finally:
-        session.close()
+    await edit(user_id, user_lang["past_broadcasts_select"], paginator, message_id=message_id)
 
 
-async def open_past_broadcasts(user_id, streamer_id, main_page, stream_page, message_id):
-    user_lang = get_user_lang(user_id)
-    max_pages = get_number_of_past_broadcasts(streamer_id)
+async def open_past_broadcasts(user_id, history_key, main_page, stream_page, message_id):
+    group = get_broadcast_group(user_id, history_key)
+    if group is None:
+        return await choose_past_broadcast(user_id, main_page, message_id)
+    max_pages = len(group.broadcast_ids)
     stream_page = limit_page(stream_page, max_pages)
-    stream_info = get_past_broadcasts(streamer_id, stream_page - 1)
+    stream_info = get_past_broadcast(group, stream_page)
+    if stream_info is None:
+        return await choose_past_broadcast(user_id, main_page, message_id)
 
-    if stream_info is not None:
-        paginator = InlineKeyboardPaginator(
-            page_count=max_pages,
-            current_page=stream_page,
-            data_pattern=f"past_broadcasts|{streamer_id}|{main_page}|" + "{page}")
-        if stream_info.title_history:
-            paginator.add_before(InlineKeyboardButton(text=f"📜 {user_lang['title_history']}",
-                                                      callback_data=f"stream_titles"
-                                                                    f"|{streamer_id}|{main_page}|{stream_page}|1"))
-        paginator.add_after(InlineKeyboardButton(text=f"⬅️ {user_lang['return_to_list']}",
-                                                 callback_data=f"choose_past_broadcast|{main_page}"))
-        paginator.add_after(create_back(user_lang))
+    user_lang = get_user_lang(user_id)
+    paginator = InlineKeyboardPaginator(
+        page_count=max_pages,
+        current_page=stream_page,
+        data_pattern=f"past_broadcasts|{history_key}|{main_page}|" + "{page}")
+    if stream_info.title_history:
+        paginator.add_before(InlineKeyboardButton(text=f"📜 {user_lang['title_history']}",
+                                                  callback_data=f"stream_titles|{history_key}|{main_page}|{stream_page}|1"))
+    paginator.add_after(InlineKeyboardButton(text=f"⬅️ {user_lang['return_to_list']}",
+                                             callback_data=f"choose_past_broadcast|{main_page}"))
+    paginator.add_after(create_back(user_lang))
 
-        session = db.get_session()
-        try:
-            user = session.query(User).filter(User.id == user_id).first()
-            user_tz = user.timezone if user else 0
-            _start, end = (stream_info.start_time.replace(tzinfo=pytz.utc).timestamp(),
-                           stream_info.end_time.replace(tzinfo=pytz.utc).timestamp())
-
-            @dataclass
-            class Data:
-                category_history: list
-                is_full: bool
-
-            category_history = parse_category_history(streamer_id, Data(stream_info.category_history,
-                                                                         stream_info.is_full), _start, end)
-
-            duration = format_h_m_s(end - _start)
-            text = user_lang["past_broadcast_card"].format(
-                create_channel_link(streamer_id, label=stream_info.channel_name),
-                timestamp_to_date(_start, user_tz),
-                timestamp_to_date(end, user_tz),
-                duration,
-                format_number(stream_info.avg_viewers),
-                format_number(stream_info.max_viewers),
-                category_history
-            )
-
-            if not stream_info.vod_id:
-                paginator.add_before(InlineKeyboardButton(text=f"🔍 {user_lang['search_vod']}",
-                                                          callback_data=f"search_vod"
-                                                                        f"|{streamer_id}|{main_page}|{stream_page}"))
-            else:
-                text += f"\n\n{create_vod_link(stream_info.vod_id, user_lang)}"
-
-            await edit(user_id, text, paginator, message_id=message_id, is_bold=False)
-        finally:
-            session.close()
+    with db.get_session() as session:
+        user = session.get(User, user_id)
+        user_tz = user.timezone if user else 0
+    start_time, end_time = (stream_info.start_time.replace(tzinfo=pytz.utc).timestamp(),
+                            stream_info.end_time.replace(tzinfo=pytz.utc).timestamp())
+    category_history = parse_category_history(group.streamer_id, stream_info, start_time, end_time)
+    text = user_lang["past_broadcast_card"].format(
+        create_channel_link(group.streamer_id, label=group.label_for_broadcast(stream_info)),
+        timestamp_to_date(start_time, user_tz),
+        timestamp_to_date(end_time, user_tz),
+        format_h_m_s(end_time - start_time),
+        format_number(stream_info.avg_viewers),
+        format_number(stream_info.max_viewers),
+        category_history,
+    )
+    if stream_info.vod_id:
+        text += f"\n\n{create_vod_link(stream_info.vod_id, user_lang)}"
+    elif stream_info.user_id and stream_info.stream_id:
+        paginator.add_before(InlineKeyboardButton(text=f"🔍 {user_lang['search_vod']}",
+                                                  callback_data=f"search_vod|{history_key}|{main_page}|{stream_page}"))
+    await edit(user_id, text, paginator, message_id=message_id, is_bold=False)
 
 
 async def search_vod(stream_info):
@@ -745,28 +718,13 @@ async def get_text_messages(message):
         if "in_add_streamers" in events:
             interaction = events["in_add_streamers"]
             logins = filter_channels(dict.fromkeys(mess.lower().split()))
-            session.close()  # Do not hold the user query open during a Twitch request.
-            profiles = []
-            if logins:
-                try:
-                    connector = aiohttp.TCPConnector(family=socket.AF_INET)
-                    async with aiohttp.ClientSession(connector=connector, headers=config.head) as twitch_session:
-                        profiles = await resolve_user_logins(
-                            partial(request_helix, twitch_session), config.url_users, logins,
-                        )
-                except TwitchRequestError:
-                    if get_user_events(user_id).get("in_add_streamers") == interaction:
-                        await send(user_id, user_lang.get("twitch_lookup_failed", "Twitch lookup failed. Try again."))
-                    return
-            if get_user_events(user_id).get("in_add_streamers") != interaction:
+            if not logins:
+                await send(user_id, user_lang.get("invalid_twitch_login", "Enter a Twitch username (letters, numbers, or underscores)."))
                 return
-            if not profiles:
-                await send(user_id, user_lang.get("twitch_channels_not_found", "No matching Twitch channels were found."))
-                return
-            added_channels, is_limit = add_channels_to_user(user_id, profiles)
+            added_channels, is_limit = add_channels_to_user(user_id, logins)
             if len(added_channels) > 0:
                 await send(user_id, f"{user_lang['add_success']} {len(added_channels)} "
-                                    f"({', '.join(added_channels)})")
+                                    f"({html.quote(', '.join(added_channels))})")
             if is_limit:
                 await send(user_id, user_lang["limit_streamers"].format(config.streamers_limit_by_user))
             if get_user_events(user_id).get("in_add_streamers") == interaction:
@@ -859,22 +817,33 @@ async def download_stream_preview(url: str) -> bytes | None:
 
 
 async def send_alerts(changes, loop):
+    notified = set()
     for streamer_id, change_data in changes.items():
-        stream = streams[streamer_id]
+        stream = streams.get(streamer_id)
+        if not stream or not stream.online or not stream.user_id:
+            continue
         login, display = get_channel_names(streamer_id)
+        if not login:
+            continue
         alerts = []
-        session = db.get_session()
-        try:
-            followers = session.query(UserFollowing).filter(
-                UserFollowing.streamer_id == streamer_id
-            ).all()
-
+        with db.get_session() as session:
+            followers = session.query(UserFollowing).join(Streamer, Streamer.id == UserFollowing.streamer_id).filter(
+                Streamer.user_id == stream.user_id,
+            )
+            recipients = {}
             for following in followers:
-                user = following.user
+                if following.user_id not in recipients:
+                    recipients[following.user_id] = [following.user, 0]
+                recipients[following.user_id][1] |= alert_mask(following.alert_settings)
+
+            for user_id, (user, settings) in recipients.items():
+                notification = user_id, stream.user_id
+                if notification in notified:
+                    continue
                 if user and in_time_range(user.time_range) and not user.mute_alerts:
                     user_lang = get_user_lang(user.id)
                     duration = timestamp_to_duration(stream.timestamp_start)
-                    user_bin_list = bin_to_list(following.alert_settings)
+                    user_bin_list = bin_to_list(settings)
                     viewers_and_duration = f"⌛ {duration}\n👤 {stream.viewers_str}"
 
                     answer = ""
@@ -903,11 +872,9 @@ async def send_alerts(changes, loop):
                             break
 
                     if answer:
-                        url_button = (InlineKeyboardButton(text=user_lang["go_to_stream"],
-                                                           url=f"https://twitch.tv/{login}") if login else None)
-                        alerts.append(AlertObject(user.id, answer, login or display, change_data, url_button))
-        finally:
-            session.close()
+                        url_button = InlineKeyboardButton(text=user_lang["go_to_stream"], url=f"https://twitch.tv/{login}")
+                        alerts.append(AlertObject(user.id, answer, display, change_data, url_button))
+                        notified.add(notification)
 
         if alerts:
             loop.create_task(send_alert_batch(alerts, stream.thumbnail_url))

@@ -60,9 +60,12 @@ class Streamer(Base):
 
     id = Column(String, primary_key=True)  # Stable local key, including for unresolved legacy rows
     channel_name = Column(String, index=True)  # Current Twitch login
-    user_id = Column(String, unique=True, index=True)  # Permanent Twitch account ID
+    user_id = Column(String, index=True)  # Permanent Twitch account ID; legacy rows may share one
     display_name = Column(String)
     last_seen = Column(DateTime)
+    previous_logins = Column(JSON)
+    previous_display_names = Column(JSON)  # Display names keyed by their former login
+    login_current = Column(Boolean)  # False only if a different account has been observed using this login
 
     temp_info = relationship("TempStreamInfo", back_populates="streamer")
 
@@ -72,6 +75,7 @@ class PastBroadcast(Base):
 
     id = Column(Integer, primary_key=True)
     channel_name = Column(String)  # Login at the time of this broadcast, not a foreign key
+    display_name = Column(String)  # Nickname recorded for that login
     start_time = Column(DateTime)
     end_time = Column(DateTime)
     is_full = Column(Boolean)
@@ -82,15 +86,17 @@ class PastBroadcast(Base):
     vod_id = Column(String)
     title_history = Column(JSON)  # List of titles
     category_history = Column(JSON)  # List of {"category": timestamp}
+    account_history = Column(Boolean)  # New archives use the Twitch ID group; NULL marks historical rows
 
 
 class TempStreamInfo(Base):
     __tablename__ = 'temp_stream_info'
 
     id = Column(Integer, primary_key=True)
-    streamer_id = Column(String, ForeignKey('streamers.id'))
-    stream_id = Column(String)  # Twitch broadcast ID, to separate broadcasts across restarts
+    streamer_id = Column(String, ForeignKey('streamers.id'), index=True)
+    stream_id = Column(String, index=True)  # Twitch broadcast ID shared by all subscriptions to it
     user_login = Column(String)  # Snapshot for this broadcast, independent of the current channel name
+    display_name = Column(String)  # Display name that belonged to the recorded login
     is_full = Column(Boolean)
     viewers_data = Column(JSON)  # {avg: float, count: int, max: int}
     title_history = Column(JSON)  # List of titles

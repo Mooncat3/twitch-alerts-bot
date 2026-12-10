@@ -45,9 +45,17 @@ Non-empty file values take precedence over process environment variables so a re
 
 ### Streamer IDs and broadcast history
 
-On startup, the bot upgrades the SQLite streamer schema and uses unambiguous IDs already recorded in past broadcasts. It asks Twitch to resolve new subscriptions and legacy logins without a recorded ID. Unresolved lookups are retried; if the same legacy login has conflicting historical IDs, the bot keeps the subscription without guessing which account it belongs to. Live polling uses Twitch user IDs. The bot updates login and display names from live responses and checks followed accounts by ID every five minutes, including accounts that are offline.
+The SQLite upgrade does not contact Twitch or remove streamer records, last-seen timestamps, or past broadcasts. It fills missing legacy IDs only when the local broadcast history identifies one account for that login.
 
-Subscriptions stay with the same account when its login changes. The history browser combines broadcasts across old logins by Twitch ID and displays each broadcast's recorded login. Older broadcasts without a Twitch ID are preserved but aren't shown under an account, since a login alone may have been reused.
+New subscriptions are saved by login without a Twitch lookup. Live polling uses IDs where known and logins otherwise. A pending subscription learns its ID only from a matching live response. An offline or missing login remains subscribed. Known accounts are also checked by ID every five minutes for name changes while offline.
+
+Subscriptions stay with the same account when its login changes. Existing broadcast history stays under the recorded login. New broadcasts are grouped by Twitch ID under the current login, without duplicating history across subscriptions to the same account. Broadcasts without a Twitch ID are preserved but aren't assigned to an account by login alone.
+
+Streamer menus prefer the Twitch display name and fall back to the login. The main list shows one row per known Twitch account and lists former names on that row. Renames update the existing profile and preserve the old login and display name together. The history browser uses the recorded display name when available and never substitutes today's name for an older login.
+
+Notification settings and the removal menu show one current entry per account. The bot polls that account by Twitch ID, never by a known former login, and sends at most one alert per chat for it. An alert is enabled if any saved follow for that account enables it. Toggling changes only that option; choosing Unfollow removes that chat's follows for the account, not its profiles or broadcast history.
+
+`temp_stream_info` retains tracking snapshots when a streamer goes offline, is unfollowed, or starts another broadcast. Subscriptions to the same active broadcast share one tracking snapshot. Re-importing legacy tracking data fills missing fields on the existing `streamer_id` instead of inserting another copy. If that snapshot has no broadcast ID, live polling can attach it to the current broadcast when the saved sample times are compatible. The SQLite upgrade also guards against deleting a snapshot or reusing its row for a different broadcast.
 
 ## Stack
 - Python 3.12
