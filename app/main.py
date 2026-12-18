@@ -21,6 +21,12 @@ import asyncio
 from bot_credentials import CredentialsError
 from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles
 from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
+from platforms import (
+    KICK, TWITCH, filter_channel_logins, live_to_stream_object, platform_badge, platform_profile_url,
+    streamer_platform,
+)
+from kick_api import KickRequestError
+from platform_providers import KickProvider, TwitchProvider
 
 class IPv4OnlyAiohttpSession(AiohttpSession):
     def __init__(self, **kwargs: Any):
@@ -47,6 +53,9 @@ class TwitchRequestError(Exception):
     pass
 
 
+PlatformRequestError = (TwitchRequestError, KickRequestError)
+
+
 async def request_helix(session, url, params):
     try:
         for can_refresh in (True, False):
@@ -65,60 +74,93 @@ async def request_helix(session, url, params):
         raise TwitchRequestError("Twitch request failed") from None
 
 
-async def refresh_streamer_profiles(request):
-    ids = [streamer.user_id for streamer in get_followed_streamers() if streamer.user_id]
-    profiles = await fetch_users_by_id(request, config.url_users, ids)
+async def refresh_platform_profiles(provider, groups):
+    platform = provider.platform
+    accounts = {group.profile.user_id for group in groups
+                if group.profile.user_id and streamer_platform(group.profile) == platform}
+    if not accounts:
+        return
+    profiles = await provider.fetch_profiles(sorted(accounts))
     if profiles:
         with db.get_session() as session:
-            sync_streamer_profiles(session, ((user["id"], user["login"], user.get("display_name")) for user in profiles))
+            sync_streamer_profiles(session, profiles, platform=platform)
             session.commit()
 
 
-async def fetch_stream_snapshot(request, groups):
-    by_id = {group.profile.user_id: group for group in groups if group.profile.user_id}
-    by_login = {group.profile.channel_name.lower(): group for group in groups if not group.profile.user_id}
-    by_login = {login: by_login[login] for login in filter_channels(by_login)}
+async def fetch_platform_snapshot(provider, groups, previous_streams):
+    platform = provider.platform
+    platform_groups = [group for group in groups if streamer_platform(group.profile) == platform]
+    by_id = {group.profile.user_id: group for group in platform_groups if group.profile.user_id}
+    # Only logins that can be sent to this platform are looked up by name.
+    by_login = {group.profile.channel_name.lower(): group for group in platform_groups
+                if not group.profile.user_id and group.profile.channel_name}
+    by_login = {login: by_login[login]
+                for login in filter_channel_logins(by_login, config.user_pattern(platform))}
 
-    live_by_id = await fetch_live_streams(request, config.url_stream, by_id)
-    live_by_login = await fetch_live_streams_by_login(request, config.url_stream, by_login)
-    current = {group.profile.id: StreamObject(user_id=group.profile.user_id or "") for group in groups}
-    archive_names = {(stream.user_id, stream.stream_id): (stream.user_login, stream.user_display_name)
-                     for stream in streams.values() if stream.online}
-    learned_ids, profiles = [], []
-    live = {}
-    for field, targets, records in (("user_id", by_id, live_by_id), ("user_login", by_login, live_by_login)):
-        for data in records:
-            key = data[field] if field == "user_id" else data[field].lower()
-            matched = targets.get(key)
-            if not matched:
-                continue
-            twitch_id, login = data["user_id"], data["user_login"]
-            profiles.append((twitch_id, login, data.get("user_name")))
-            if field == "user_login":
-                learned_ids.extend((streamer_id, twitch_id, login) for streamer_id in matched.streamer_ids)
-            current.pop(matched.profile.id, None)
-            group = by_id.get(twitch_id, matched)
-            # A newly resolved login may already have been fetched by ID this cycle.
-            _, _, tracking_ids = live.setdefault(twitch_id, (group, data, set(group.streamer_ids)))
-            tracking_ids.update(matched.streamer_ids)
+    live_by_id, live_by_login, profiles = await provider.fetch_live(tuple(by_id), tuple(by_login))
+    current = {group.profile.id: StreamObject(user_id=group.profile.user_id or "", platform=platform)
+               for group in platform_groups}
+    archive_names = {account_identity(streamer_platform(stream), stream.user_id): (stream.user_login, stream.user_display_name)
+                     for stream in previous_streams.values() if stream.online and stream.user_id}
+    learned_ids, live = [], {}
 
-    for twitch_id, (group, data, tracking_ids) in live.items():
-        stream = stream_from_twitch(data)
-        stream.tracking_streamer_ids = tuple(sorted(tracking_ids))
-        saved = archive_names.get((twitch_id, stream.stream_id))
+    def add_live(stream, matched, account_id, login):
+        group = by_id.get(account_id, matched)
+        _, _, tracking_ids = live.setdefault(account_id, (group, stream, set(group.streamer_ids)))
+        tracking_ids.update(matched.streamer_ids)
+        if matched.profile.channel_name and matched.profile.channel_name.lower() == login:
+            learned_ids.extend((streamer_id, account_id, login) for streamer_id in matched.streamer_ids)
+        if not login and group.profile.channel_name:
+            stream.user_login = group.profile.channel_name
+
+    for data in live_by_id:
+        matched = by_id.get(data.user_id)
+        if matched:
+            add_live(data, matched, data.user_id, data.user_login)
+    for login, data in live_by_login:
+        matched = by_login.get((login or data.user_login or "").lower())
+        if matched and data.user_id:
+            add_live(data, matched, data.user_id, (login or data.user_login or "").lower())
+    if platform == KICK:
+        # Kick's channel lookup by slug directly identifies the broadcaster, even while offline.
+        for account_id, login, _ in profiles:
+            matched = by_login.get((login or "").lower())
+            if matched:
+                learned_ids.extend((streamer_id, account_id, login) for streamer_id in matched.streamer_ids)
+
+    for account_id, (group, stream, tracking_ids) in live.items():
+        current.pop(group.profile.id, None)
+        stream_platform = streamer_platform(stream)
+        stream_obj = live_to_stream_object(stream)
+        stream_obj.tracking_streamer_ids = tuple(sorted(tracking_ids))
+        saved = archive_names.get(account_identity(stream_platform, account_id))
         if saved:
             saved_login, saved_display = saved
-            stream.user_display_name = saved_display or display_name_for_login(
-                saved_login, stream.user_login, stream.user_display_name,
+            stream_obj.user_display_name = saved_display or display_name_for_login(
+                saved_login, stream_obj.user_login, stream_obj.user_display_name,
             )
-            stream.user_login = saved_login
-        current[group.profile.id] = stream
+            stream_obj.user_login = saved_login
+        current[group.profile.id] = stream_obj
+
     if profiles:
         with db.get_session() as session:
             learn_live_streamer_ids(session, learned_ids)
-            sync_streamer_profiles(session, profiles)
+            sync_streamer_profiles(session, profiles, platform=platform)
             session.commit()
     return current
+
+
+async def fetch_all_snapshots(providers, groups, previous_streams):
+    current, errors = {}, []
+    for provider in providers:
+        try:
+            current.update(await fetch_platform_snapshot(provider, groups, previous_streams))
+        except PlatformRequestError as error:
+            # One platform's outage must not stop alerts for the other platform.
+            errors.append((provider.platform, error))
+    if providers and len(errors) == len(providers):
+        raise errors[0][1]
+    return current, errors
 
 
 async def get_streams_data(loop):
@@ -126,23 +168,31 @@ async def get_streams_data(loop):
     async with aiohttp.ClientSession(connector=connector) as session:
         request = partial(request_helix, session)
         next_profile_refresh = 0
+        kick_provider = KickProvider.create(config, session)
         while True:
             config.update_config()
             session.headers.update(config.head)
+            providers = [TwitchProvider(config, request)]
+            if config.kick_configured():
+                kick_provider._sync_config()
+                providers.append(kick_provider)
 
+            groups = get_current_streamer_groups()
             if loop.time() >= next_profile_refresh:
                 next_profile_refresh = loop.time() + PROFILE_REFRESH_INTERVAL
-                try:
-                    await refresh_streamer_profiles(request)
-                except TwitchRequestError as error:
-                    logging.warning("Could not refresh Twitch profiles: %s", error)
+                for provider in providers:
+                    try:
+                        await refresh_platform_profiles(provider, groups)
+                    except PlatformRequestError as error:
+                        logging.warning("Could not refresh %s profiles: %s", provider.platform, error)
 
             try:
-                groups = get_current_streamer_groups()
-                current = await fetch_stream_snapshot(request, groups)
-            except TwitchRequestError as error:
-                logging.warning("Could not fetch Twitch streams: %s", error)
+                current, errors = await fetch_all_snapshots(providers, groups, streams)
+            except PlatformRequestError as error:
+                logging.warning("Could not fetch live streams: %s", error)
             else:
+                for platform, error in errors:
+                    logging.warning("Could not fetch %s streams: %s", platform, error)
                 streams_past = streams.copy()
                 streams.clear()
                 streams.update(current)
@@ -225,6 +275,21 @@ async def streamers_page(user_id, page, message_id, update_event=True):
     return await edit(user_id, text, paginator, message_id=message_id)
 
 
+async def choose_add_platform(user_id, message_id):
+    user_lang = get_user_lang(user_id)
+    markup = InlineKeyboardBuilder()
+    markup.row(InlineKeyboardButton(
+        text=f"{platform_badge(TWITCH)} {user_lang['platform_twitch']}",
+        callback_data="add_platform|twitch",
+    ))
+    markup.row(InlineKeyboardButton(
+        text=f"{platform_badge(KICK)} {user_lang['platform_kick']}",
+        callback_data="add_platform|kick",
+    ))
+    markup.row(create_back(user_lang))
+    await edit(user_id, user_lang["choose_platform"], markup, message_id=message_id)
+
+
 async def delete_streamers(user_id, page, message_id):
     user_lang = get_user_lang(user_id)
     groups = get_current_streamer_groups(user_id)
@@ -240,7 +305,7 @@ async def delete_streamers(user_id, page, message_id):
         data_pattern="delete_streamers|{page}")
     for group in get_page(groups, page):
         profile = group.profile
-        paginator.add_before(InlineKeyboardButton(text=f"❌ {streamer_label(profile)}",
+        paginator.add_before(InlineKeyboardButton(text=f"❌ {streamer_label(profile, badge=True)}",
                                                   callback_data=f"delete|{profile.id}|{page}"))
     paginator.add_after(create_back(user_lang))
     await edit(user_id, user_lang["delete_nicknames"], paginator, message_id=message_id)
@@ -382,8 +447,14 @@ async def process_command(command, args, user_id, message_id):
             await process_command("settings", [], user_id, message_id)
 
         case "add_streamers":
-            add_event_to_user(user_id, "in_add_streamers", arg=uuid4().hex, message_id=message_id)
-            await edit(user_id, user_lang["enter_nicknames"], back_markup(user_lang), message_id=message_id)
+            await choose_add_platform(user_id, message_id)
+
+        case "add_platform":
+            platform = normalize_platform(args[0])
+            interaction = f"{uuid4().hex}:{platform}"
+            add_event_to_user(user_id, "in_add_streamers", arg=interaction, message_id=message_id)
+            text = user_lang[f"enter_nicknames_{platform}"]
+            await edit(user_id, f"{platform_badge(platform)} {text}", back_markup(user_lang), message_id=message_id)
 
         case "delete_streamers" | "delete":
             await process_delete_commands(user_id, command, args, message_id)
@@ -492,7 +563,8 @@ async def open_past_broadcasts(user_id, history_key, main_page, stream_page, mes
                             stream_info.end_time.replace(tzinfo=pytz.utc).timestamp())
     category_history = parse_category_history(group.streamer_id, stream_info, start_time, end_time)
     text = user_lang["past_broadcast_card"].format(
-        create_channel_link(group.streamer_id, label=group.label_for_broadcast(stream_info)),
+        create_channel_link(group.streamer_id, label=group.label_for_broadcast(stream_info),
+                            platform=group.platform),
         timestamp_to_date(start_time, user_tz),
         timestamp_to_date(end_time, user_tz),
         format_h_m_s(end_time - start_time),
@@ -502,7 +574,7 @@ async def open_past_broadcasts(user_id, history_key, main_page, stream_page, mes
     )
     if stream_info.vod_id:
         text += f"\n\n{create_vod_link(stream_info.vod_id, user_lang)}"
-    elif stream_info.user_id and stream_info.stream_id:
+    elif (group.platform == TWITCH and stream_info.user_id and stream_info.stream_id):
         paginator.add_before(InlineKeyboardButton(text=f"🔍 {user_lang['search_vod']}",
                                                   callback_data=f"search_vod|{history_key}|{main_page}|{stream_page}"))
     await edit(user_id, text, paginator, message_id=message_id, is_bold=False)
@@ -717,11 +789,15 @@ async def get_text_messages(message):
         events = get_user_events(user_id)
         if "in_add_streamers" in events:
             interaction = events["in_add_streamers"]
-            logins = filter_channels(dict.fromkeys(mess.lower().split()))
+            platform = normalize_platform(interaction.split(":", 1)[1]) if ":" in interaction else TWITCH
+            logins = filter_channels(dict.fromkeys(mess.lower().split()), platform)
             if not logins:
-                await send(user_id, user_lang.get("invalid_twitch_login", "Enter a Twitch username (letters, numbers, or underscores)."))
+                if platform == KICK:
+                    await send(user_id, user_lang["invalid_kick_slug"])
+                else:
+                    await send(user_id, user_lang["invalid_twitch_login"])
                 return
-            added_channels, is_limit = add_channels_to_user(user_id, logins)
+            added_channels, is_limit = add_channels_to_user(user_id, logins, platform)
             if len(added_channels) > 0:
                 await send(user_id, f"{user_lang['add_success']} {len(added_channels)} "
                                     f"({html.quote(', '.join(added_channels))})")
@@ -803,15 +879,15 @@ async def download_stream_preview(url: str) -> bytes | None:
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             async with session.get(url, params={"t": get_timestamp_utc()}) as response:
                 if response.status != 200:
-                    logging.warning("Twitch preview download returned HTTP %s; sending text only", response.status)
+                    logging.warning("Stream preview download returned HTTP %s; sending text only", response.status)
                     return None
                 photo = await response.read()
     except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-        logging.warning("Twitch preview download failed (%s); sending text only", type(exc).__name__)
+        logging.warning("Stream preview download failed (%s); sending text only", type(exc).__name__)
         return None
 
     if not photo:
-        logging.warning("Twitch preview download returned an empty body; sending text only")
+        logging.warning("Stream preview download returned an empty body; sending text only")
         return None
     return photo
 
@@ -822,13 +898,17 @@ async def send_alerts(changes, loop):
         stream = streams.get(streamer_id)
         if not stream or not stream.online or not stream.user_id:
             continue
-        login, display = get_channel_names(streamer_id)
+        login, display, profile_platform = get_channel_names(streamer_id)
+        platform = streamer_platform(stream)
+        if not login:
+            # A fresh live response can resolve a pending streamer's ID before the profile sync commits.
+            login, display, profile_platform = get_streamer_profile(streamer_id)
         if not login:
             continue
         alerts = []
         with db.get_session() as session:
             followers = session.query(UserFollowing).join(Streamer, Streamer.id == UserFollowing.streamer_id).filter(
-                Streamer.user_id == stream.user_id,
+                Streamer.user_id == stream.user_id, Streamer.platform == platform,
             )
             recipients = {}
             for following in followers:
@@ -837,7 +917,7 @@ async def send_alerts(changes, loop):
                 recipients[following.user_id][1] |= alert_mask(following.alert_settings)
 
             for user_id, (user, settings) in recipients.items():
-                notification = user_id, stream.user_id
+                notification = user_id, account_identity(platform, stream.user_id)
                 if notification in notified:
                     continue
                 if user and in_time_range(user.time_range) and not user.mute_alerts:
@@ -845,25 +925,26 @@ async def send_alerts(changes, loop):
                     duration = timestamp_to_duration(stream.timestamp_start)
                     user_bin_list = bin_to_list(settings)
                     viewers_and_duration = f"⌛ {duration}\n👤 {stream.viewers_str}"
+                    link_kwargs = {"platform": platform, "login": login if platform == profile_platform else None}
 
                     answer = ""
                     for change_type in change_data:
                         if change_type == "go_online" and user_bin_list[1]:
                             answer = user_lang["stream_alert"].format(
-                                create_channel_link(streamer_id, True),
+                                f"{platform_badge(platform)} {create_channel_link(streamer_id, True, **link_kwargs)}",
                                 stream.title,
                                 stream.category
                             )
                         elif change_type == "change_category" and user_bin_list[0]:
                             answer = user_lang["category_alert"].format(
-                                create_channel_link(streamer_id),
+                                f"{platform_badge(platform)} {create_channel_link(streamer_id, **link_kwargs)}",
                                 stream.category,
                                 stream.title,
                                 viewers_and_duration
                             )
                         elif change_type == "change_stream_name" and user_bin_list[2]:
                             answer = user_lang["stream_name_alert"].format(
-                                create_channel_link(streamer_id),
+                                f"{platform_badge(platform)} {create_channel_link(streamer_id, **link_kwargs)}",
                                 stream.title,
                                 stream.category,
                                 viewers_and_duration
@@ -872,8 +953,10 @@ async def send_alerts(changes, loop):
                             break
 
                     if answer:
-                        url_button = InlineKeyboardButton(text=user_lang["go_to_stream"], url=f"https://twitch.tv/{login}")
-                        alerts.append(AlertObject(user.id, answer, display, change_data, url_button))
+                        url_button = InlineKeyboardButton(text=user_lang["go_to_stream"],
+                                                          url=platform_profile_url(platform, login))
+                        alerts.append(AlertObject(user.id, answer, f"{platform_badge(platform)} {display}",
+                                                  change_data, url_button))
                         notified.add(notification)
 
         if alerts:
@@ -1016,7 +1099,7 @@ async def process_operation(message):
                         photo = message.photo = await download_stream_preview(photo)
                     if photo:
                         if isinstance(photo, bytes):
-                            photo = types.BufferedInputFile(photo, filename="twitch-preview.jpg")
+                            photo = types.BufferedInputFile(photo, filename="stream-preview.jpg")
                         s = await bot.send_photo(
                             message.user_id,
                             photo,

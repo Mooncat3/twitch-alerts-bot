@@ -53,6 +53,7 @@ class BotCredentialsTests(unittest.TestCase):
         self.assertEqual(load_credentials(self.env_file), {
             "bot_token": "legacy-telegram-token",
             "oauth": "legacy-token", "client_id": "chosen-id", "client_secret": "fake ${literal} # value",
+            "kick_client_id": "", "kick_client_secret": "",
         })
         self.assertEqual(self.db_config(), {"update_time": "30"})
         self.assertEqual(dotenv_values(self.env_file)["TWITCH_CLIENT_ID"], "chosen-id")
@@ -96,6 +97,7 @@ class BotCredentialsTests(unittest.TestCase):
         self.assertEqual(load_credentials(self.env_file), {
             "bot_token": "injected-telegram-token",
             "oauth": "legacy-token", "client_id": "legacy-id", "client_secret": "injected-secret",
+            "kick_client_id": "", "kick_client_secret": "",
         })
         self.assertEqual(self.db_config(), {})
 
@@ -136,6 +138,7 @@ class BotCredentialsTests(unittest.TestCase):
         self.assertEqual(load_credentials(self.env_file), {
             "bot_token": "configured-telegram-token",
             "oauth": "refreshed-token", "client_id": "existing-id", "client_secret": "injected-secret",
+            "kick_client_id": "", "kick_client_secret": "",
         })
         self.assertEqual(self.db_config(), {})
 

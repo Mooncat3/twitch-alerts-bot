@@ -138,19 +138,6 @@ def migrate_data():
             import_temp_stream_info(session, temp_stream_info_data, streamers_info_data)
             print(f"Migrated temp_stream_info.json: {len(temp_stream_info_data)} temp infos")
 
-        language_path = os.path.join('migration_data', 'language.json')
-        languages_data = load_json(language_path)
-        if languages_data:
-            # Переносим данные
-            for code, content in languages_data.items():
-                lang = Language(
-                    code=code,
-                    flag=content.get("flag", ""),
-                    name=content.get("name", ""),
-                    data={k: v for k, v in content.items() if k not in ("flag", "name")}
-                )
-                session.merge(lang)  # merge чтобы перезаписывать при повторном запуске
-
         session.commit()
         print("Migration completed successfully!")
 

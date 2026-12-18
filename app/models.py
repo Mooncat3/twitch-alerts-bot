@@ -59,8 +59,9 @@ class Streamer(Base):
     __tablename__ = 'streamers'
 
     id = Column(String, primary_key=True)  # Stable local key, including for unresolved legacy rows
-    channel_name = Column(String, index=True)  # Current Twitch login
-    user_id = Column(String, index=True)  # Permanent Twitch account ID; legacy rows may share one
+    platform = Column(String, nullable=False, default='twitch', server_default='twitch', index=True)
+    channel_name = Column(String, index=True)  # Current login/slug on the streamer's platform
+    user_id = Column(String, index=True)  # Permanent account ID on that platform; legacy rows may share one
     display_name = Column(String)
     last_seen = Column(DateTime)
     previous_logins = Column(JSON)
@@ -74,7 +75,8 @@ class PastBroadcast(Base):
     __tablename__ = 'past_broadcasts'
 
     id = Column(Integer, primary_key=True)
-    channel_name = Column(String)  # Login at the time of this broadcast, not a foreign key
+    platform = Column(String, nullable=False, default='twitch', server_default='twitch', index=True)
+    channel_name = Column(String)  # Login/slug at the time of this broadcast, not a foreign key
     display_name = Column(String)  # Nickname recorded for that login
     start_time = Column(DateTime)
     end_time = Column(DateTime)
@@ -93,6 +95,7 @@ class TempStreamInfo(Base):
     __tablename__ = 'temp_stream_info'
 
     id = Column(Integer, primary_key=True)
+    platform = Column(String, nullable=False, default='twitch', server_default='twitch')
     streamer_id = Column(String, ForeignKey('streamers.id'), index=True)
     stream_id = Column(String, index=True)  # Twitch broadcast ID shared by all subscriptions to it
     user_login = Column(String)  # Snapshot for this broadcast, independent of the current channel name
@@ -124,16 +127,6 @@ class DBConfig(Base):
 
     key = Column(String, primary_key=True)
     value = Column(String)
-
-
-class Language(Base):
-    __tablename__ = "languages"
-
-    id = Column(Integer, primary_key=True, autoincrement=True)
-    code = Column(String, unique=True, nullable=False)
-    flag = Column(String, nullable=False)
-    name = Column(String, nullable=False)
-    data = Column(JSON, nullable=False)
 
 
 class Database:

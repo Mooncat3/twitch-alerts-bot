@@ -16,6 +16,8 @@ CREDENTIAL_ENV_KEYS = {
     "oauth": "TWITCH_OAUTH",
     "client_id": "TWITCH_CLIENT_ID",
     "client_secret": "TWITCH_CLIENT_SECRET",
+    "kick_client_id": "KICK_CLIENT_ID",
+    "kick_client_secret": "KICK_CLIENT_SECRET",
 }
 
 

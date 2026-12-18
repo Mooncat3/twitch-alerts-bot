@@ -52,7 +52,9 @@ def _recover_archived_names(execute):
     observed = {}
     for twitch_id, login, display in execute("""
         SELECT user_id, channel_name, display_name FROM past_broadcasts
-        WHERE user_id IN (SELECT user_id FROM streamers WHERE user_id <> '') AND channel_name <> ''
+        WHERE platform = 'twitch'
+          AND user_id IN (SELECT user_id FROM streamers WHERE platform = 'twitch' AND user_id <> '')
+          AND channel_name <> ''
         GROUP BY user_id, channel_name, display_name ORDER BY MIN(id)
     """):
         observed.setdefault(twitch_id, []).append((login, display))
@@ -61,7 +63,7 @@ def _recover_archived_names(execute):
 
     for row_id, twitch_id, current, raw_logins, raw_names in execute("""
         SELECT id, user_id, channel_name, previous_logins, previous_display_names FROM streamers
-        WHERE user_id IS NOT NULL AND user_id <> ''
+        WHERE platform = 'twitch' AND user_id IS NOT NULL AND user_id <> ''
     """).fetchall():
         if twitch_id not in observed:
             continue
@@ -89,9 +91,11 @@ def migrate_streamer_schema(execute):
     execute("BEGIN IMMEDIATE")
     _detach_broadcast_login(execute)
     history_columns = {row[1] for row in execute("PRAGMA table_info(past_broadcasts)")}
-    for column, sql_type in (("account_history", "BOOLEAN"), ("display_name", "VARCHAR")):
+    for column, sql_type in (("account_history", "BOOLEAN"), ("display_name", "VARCHAR"), ("platform", "VARCHAR DEFAULT 'twitch'")):
         if column not in history_columns:
             execute(f"ALTER TABLE past_broadcasts ADD COLUMN {column} {sql_type}")
+    # Existing history predates Kick support, so every stored broadcast is a Twitch broadcast.
+    execute("UPDATE past_broadcasts SET platform = 'twitch' WHERE platform IS NULL OR platform = ''")
     columns = {row[1] for row in execute("PRAGMA table_info(streamers)")}
     if "id" not in columns:
         # Keep existing references intact: their old login becomes a stable local key.
@@ -99,9 +103,11 @@ def migrate_streamer_schema(execute):
         execute("ALTER TABLE streamers ADD COLUMN channel_name VARCHAR")
         execute("UPDATE streamers SET channel_name = id")
     for column, sql_type in (("user_id", "VARCHAR"), ("previous_logins", "JSON"),
-                             ("previous_display_names", "JSON"), ("login_current", "BOOLEAN")):
+                             ("previous_display_names", "JSON"), ("login_current", "BOOLEAN"),
+                             ("platform", "VARCHAR DEFAULT 'twitch'")):
         if column not in columns:
             execute(f"ALTER TABLE streamers ADD COLUMN {column} {sql_type}")
+    execute("UPDATE streamers SET platform = 'twitch' WHERE platform IS NULL OR platform = ''")
 
     for table in ("user_following", "temp_stream_info"):
         if any(row[1] == "channel_name" for row in execute(f"PRAGMA table_info({table})")):
@@ -117,8 +123,21 @@ def migrate_streamer_schema(execute):
     for column in ("stream_id", "user_login", "display_name"):
         if column not in temp_columns:
             execute(f"ALTER TABLE temp_stream_info ADD COLUMN {column} VARCHAR")
+    if "platform" not in temp_columns:
+        execute("ALTER TABLE temp_stream_info ADD COLUMN platform VARCHAR DEFAULT 'twitch'")
+    # Tracking snapshots are keyed by the local streamer row, so derive the platform from it when known.
+    execute("""
+        UPDATE temp_stream_info
+        SET platform = COALESCE(
+            (SELECT platform FROM streamers WHERE streamers.id = temp_stream_info.streamer_id),
+            'twitch'
+        )
+        WHERE platform IS NULL OR platform = ''
+    """)
 
     execute("CREATE INDEX IF NOT EXISTS ix_streamers_channel_name ON streamers (channel_name)")
+    execute("CREATE INDEX IF NOT EXISTS ix_streamers_platform ON streamers (platform)")
+    execute("CREATE INDEX IF NOT EXISTS ix_past_broadcasts_platform ON past_broadcasts (platform)")
     # Multiple preserved aliases may refer to the same Twitch account.
     if any(row[1] == "ix_streamers_user_id" and row[2] for row in execute("PRAGMA index_list(streamers)")):
         execute("DROP INDEX ix_streamers_user_id")
@@ -149,6 +168,7 @@ def migrate_streamer_schema(execute):
         SELECT s.id, MIN(p.user_id)
         FROM streamers s JOIN past_broadcasts p ON p.channel_name COLLATE NOCASE = s.channel_name
         WHERE (s.user_id IS NULL OR s.user_id = '') AND s.id NOT LIKE ?
+          AND COALESCE(s.platform, 'twitch') = COALESCE(p.platform, 'twitch')
           AND p.user_id IS NOT NULL AND p.user_id <> ''
         GROUP BY s.id HAVING COUNT(DISTINCT p.user_id) = 1
     """, (f"{PENDING_STREAMER_PREFIX}%",)).fetchall()

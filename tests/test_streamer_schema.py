@@ -68,7 +68,7 @@ class StreamerMigrationTests(unittest.TestCase):
             self.db.execute("INSERT INTO streamers (id, channel_name, user_id) VALUES ('twitch:99', 'old_name', '99')")
         self.migrate()
 
-        self.assertEqual(self.query("SELECT * FROM past_broadcasts ORDER BY id"), [(*row, None, None) for row in original_history])
+        self.assertEqual(self.query("SELECT * FROM past_broadcasts ORDER BY id"), [(*row, None, None, "twitch") for row in original_history])
         self.assertEqual(self.query("SELECT channel_name FROM past_broadcasts WHERE user_id = '42' ORDER BY id"), [
             ("old_name",), ("later_name",),
         ])

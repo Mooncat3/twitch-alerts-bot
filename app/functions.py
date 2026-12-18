@@ -16,7 +16,12 @@ from streamer_identity import (
     current_streamer_groups_for_user, notification_groups_for_user, related_streamer_profiles,
 )
 from streamer_view import (
-    alert_mask, display_name_for_login, main_list_entries, normalize_display_name, streamer_account_key, streamer_label,
+    account_identity, alert_mask, display_name_for_login, main_list_entries, normalize_display_name,
+    streamer_account_key, streamer_label,
+)
+from platforms import (
+    KICK, TWITCH, live_to_stream_object, normalize_platform, parse_twitch_stream, platform_badge,
+    platform_profile_url, streamer_platform,
 )
 
 
@@ -33,8 +38,18 @@ def get_channel_names(streamer_id):
         streamer = session.get(Streamer, streamer_id)
         if streamer:
             login = streamer.channel_name if streamer.user_id and streamer.login_current is not False else None
-            return login, streamer_label(streamer)
-    return None, streamer_id
+            return login, streamer_label(streamer), streamer_platform(streamer)
+    return None, streamer_id, TWITCH
+
+
+def get_streamer_profile(streamer_id):
+    """Return the current channel profile (login, label, platform) even before its ID is resolved."""
+    with db.get_session() as session:
+        streamer = session.get(Streamer, streamer_id)
+        if streamer:
+            login = streamer.channel_name if streamer.login_current is not False else None
+            return login, streamer_label(streamer), streamer_platform(streamer)
+    return None, streamer_id, TWITCH
 
 
 def prettier_nicknames(streamer_id):
@@ -138,7 +153,7 @@ def create_edit_buttons(groups, page, user_lang):
     cols = user_lang["edit_alerts_text"].split("\n")
     result = [[InlineKeyboardButton(text=col, callback_data="|") for col in ["⠀", *cols]]]
     for group in get_page(groups, page):
-        row = [InlineKeyboardButton(text=group.label, callback_data="|")]
+        row = [InlineKeyboardButton(text=group.display_label, callback_data="|")]
         for index, value in enumerate(bin_to_list(group.alert_settings)):
             row.append(InlineKeyboardButton(text=get_state(value),
                                             callback_data=f"edit_alert|{group.streamer_id}|{index}|{page}"))
@@ -215,7 +230,8 @@ def update_last_seen_nicknames(streams_past):
     previous_by_id = previous_states_by_account(streams_past)
     with db.get_session() as session:
         for streamer_id, stream in streams.items():
-            previous = previous_by_id.get(stream.user_id) or streams_past.get(streamer_id)
+            previous = (previous_by_id.get(account_identity(streamer_platform(stream), stream.user_id))
+                        or streams_past.get(streamer_id))
             if previous and previous.online and not stream.online:
                 streamer = session.get(Streamer, streamer_id)
                 if streamer:
@@ -242,13 +258,14 @@ def update_alerts_count(user_id):
         session.close()
 
 
-def get_stream_tracking(session, stream_id, *, streamer_ids=(), started_at=0):
+def get_stream_tracking(session, stream_id, *, streamer_ids=(), started_at=0, platform=TWITCH):
     if not stream_id:
         return None
-    snapshots = session.query(TempStreamInfo).filter_by(stream_id=stream_id).all()
+    snapshots = session.query(TempStreamInfo).filter_by(stream_id=stream_id, platform=platform).all()
     tracking = choose_tracking_snapshot(snapshots, stream_id=stream_id)
     if tracking is None and streamer_ids:
         legacy = session.query(TempStreamInfo).filter(
+            TempStreamInfo.platform == platform,
             TempStreamInfo.streamer_id.in_(streamer_ids),
             TempStreamInfo.stream_id.is_(None) | (TempStreamInfo.stream_id == ""),
         ).all()
@@ -260,28 +277,34 @@ def update_category_history(streams_past, changes):
     active = {}
     for streamer_id, stream in streams.items():
         if stream.online and stream.stream_id:
-            active.setdefault(stream.stream_id, []).append((streamer_id, stream))
-    followed = {stream.user_id for stream in streams.values() if stream.user_id}
-    completed = {stream.stream_id: stream for stream in streams_past.values()
-                 if stream.online and stream.stream_id and stream.user_id in followed and stream.stream_id not in active}
-    started = {streams[streamer_id].stream_id for streamer_id, events in changes.items() if "go_online" in events}
+            active.setdefault((streamer_platform(stream), stream.stream_id), []).append((streamer_id, stream))
+    followed = {account_identity(streamer_platform(stream), stream.user_id)
+                for stream in streams.values() if stream.user_id}
+    completed = {key: stream for key, stream in (
+        ((streamer_platform(stream), stream.stream_id), stream) for stream in streams_past.values()
+        if stream.online and stream.stream_id and account_identity(streamer_platform(stream), stream.user_id) in followed
+    ) if key not in active}
+    started_keys = {
+        (streamer_platform(streams[streamer_id]), streams[streamer_id].stream_id)
+        for streamer_id, events in changes.items() if "go_online" in events
+    }
 
     with db.get_session() as session:
-        for stream_id, previous in completed.items():
-            temp_info = get_stream_tracking(session, stream_id)
+        for _key, previous in completed.items():
+            temp_info = get_stream_tracking(session, previous.stream_id, platform=streamer_platform(previous))
             if temp_info:
                 archive_broadcast(session, temp_info, previous)
 
-        for stream_id, aliases in active.items():
+        for (platform, stream_id), aliases in active.items():
             streamer_id, stream = aliases[0]
             tracking_ids = {alias_id for alias_id, _ in aliases}
             tracking_ids.update(stream.tracking_streamer_ids)
             temp_info = get_stream_tracking(session, stream_id, streamer_ids=tuple(sorted(tracking_ids)),
-                                            started_at=stream.timestamp_start)
+                                            started_at=stream.timestamp_start, platform=platform)
             if temp_info is None:
-                temp_info = TempStreamInfo(streamer_id=streamer_id)
+                temp_info = TempStreamInfo(streamer_id=streamer_id, platform=platform)
                 session.add(temp_info)
-            saw_start = stream_id in started
+            saw_start = (platform, stream_id) in started_keys
             fill_missing_tracking(temp_info, stream_id=stream_id, user_login=stream.user_login,
                                   display_name=stream.user_display_name, is_full=saw_start)
 
@@ -375,7 +398,8 @@ def create_channel_postfix(streamer_id, user_id):
             user = session.query(User).filter(User.id == user_id).first()
             if stream_data.online and user and user.is_show_category:
                 result = f" | ⌛ {duration} | 👤 {stream_data.viewers_str}\n"
-                temp_info = get_stream_tracking(session, stream_data.stream_id)
+                temp_info = get_stream_tracking(session, stream_data.stream_id,
+                                                platform=streamer_platform(stream_data))
                 if temp_info:
                     result += f"{parse_category_history(streamer_id, temp_info)}\n"
             elif stream_data.online:
@@ -416,9 +440,10 @@ def create_user_list(user_id, page=None, *, entries=None):
     ) else ""
     for entry in visible:
         state = streams.get(entry.status_id)
-        link = create_channel_link(entry.profile_id, state.online if state is not None else None)
+        link = create_channel_link(entry.profile_id, state.online if state is not None else None,
+                                   platform=entry.platform)
         former = f" <i>({html.quote(former_label)}: {html.quote(', '.join(entry.former_names))})</i>" if entry.former_names else ""
-        result.append(f"\n{link}{former}{create_channel_postfix(entry.status_id, user_id)}")
+        result.append(f"\n{platform_badge(entry.platform)} {link}{former}{create_channel_postfix(entry.status_id, user_id)}")
     return result
 
 
@@ -433,9 +458,13 @@ def get_broadcast_group(user_id, key):
 
 def create_past_broadcasts_list(groups, page):
     return [InlineKeyboardButton(
-        text=f"{group.label} ({len(group.broadcast_ids)})",
+        text=f"{group.display_label} ({len(group.broadcast_ids)})",
         callback_data=f"past_broadcasts|{group.key}|{page}|{len(group.broadcast_ids)}",
     ) for group in get_page(groups, page)]
+
+
+def get_broadcast_platform(group):
+    return normalize_platform(getattr(group, "platform", TWITCH))
 
 
 def format_time(delta, seconds, user_lang):
@@ -485,10 +514,11 @@ def last_seen(streamer_id, user_lang):
         return ""
 
 
-def filter_channels(channels_list):
+def filter_channels(channels_list, platform=TWITCH):
+    pattern = config.user_pattern(platform)
     channels_list_filtered = []
     for chan in channels_list:
-        filter_re = re.fullmatch(config.twitch_user_pattern, chan)
+        filter_re = re.fullmatch(pattern, chan)
         if filter_re is not None:
             channels_list_filtered.append(filter_re.string)
     return channels_list_filtered
@@ -546,8 +576,9 @@ def add_to_changes(changes, streamer_id, change_name):
 def previous_states_by_account(streams_past):
     previous = {}
     for stream in streams_past.values():
-        if stream.user_id and (stream.online or stream.user_id not in previous):
-            previous[stream.user_id] = stream
+        key = account_identity(streamer_platform(stream), stream.user_id)
+        if stream.user_id and (stream.online or key not in previous):
+            previous[key] = stream
     return previous
 
 
@@ -555,7 +586,8 @@ def check_changes(streams_past):
     changes = {}
     previous_by_id = previous_states_by_account(streams_past)
     for streamer_id, stream in streams.items():
-        previous = previous_by_id.get(stream.user_id) or streams_past.get(streamer_id)
+        previous = (previous_by_id.get(account_identity(streamer_platform(stream), stream.user_id))
+                    or streams_past.get(streamer_id))
         if previous and stream.online:
             if stream.stream_id != previous.stream_id:
                 add_to_changes(changes, streamer_id, "go_online")
@@ -632,7 +664,8 @@ def update_username(from_user):
         session.close()
 
 
-def add_channels_to_user(user_id, logins):
+def add_channels_to_user(user_id, logins, platform=TWITCH):
+    platform = normalize_platform(platform)
     added_channels = []
     is_limit = False
     with db.get_session() as session:
@@ -642,7 +675,7 @@ def add_channels_to_user(user_id, logins):
         is_user_admin = is_admin(user_id)
         account_keys = {streamer_account_key(streamer) for streamer in followed_streamers(session, user_id)}
         for login in logins:
-            streamer = find_streamer_for_login(session, login) or new_streamer_for_login(login)
+            streamer = find_streamer_for_login(session, login, platform) or new_streamer_for_login(login, platform)
             key = streamer_account_key(streamer)
             if key in account_keys:
                 continue
@@ -652,7 +685,7 @@ def add_channels_to_user(user_id, logins):
             session.add(streamer)
             session.add(UserFollowing(user_id=user_id, streamer_id=streamer.id))
             account_keys.add(key)
-            added_channels.append(streamer_label(streamer))
+            added_channels.append(f"{platform_badge(platform)} {streamer_label(streamer)}")
 
         session.commit()
         return added_channels, is_limit
@@ -666,10 +699,17 @@ def limit_page(page, len_result_list):
     return page
 
 
-def create_channel_link(streamer_id, is_online=None, *, label=None):
-    login, display = get_channel_names(streamer_id)
+def create_channel_link(streamer_id, is_online=None, *, label=None, platform=None, login=None):
+    stored_login, display, stored_platform = get_channel_names(streamer_id)
+    if login is None:
+        login = stored_login or get_streamer_profile(streamer_id)[0]
+    if platform is None:
+        platform = stored_platform
+    platform = normalize_platform(platform)
     title = f"<b>{get_online(is_online)}{html.quote(label or display)}</b>"
-    return f"<a href='https://twitch.tv/{login}'>{title}</a>" if login else title
+    if login:
+        return f"<a href='{platform_profile_url(platform, login)}'>{title}</a>"
+    return title
 
 
 def create_vod_link(vod_id, user_lang):
@@ -679,14 +719,17 @@ def create_vod_link(vod_id, user_lang):
 
 
 def archive_broadcast(session, temp_info, stream):
+    platform = streamer_platform(stream)
     # Different local subscriptions may track the same account's broadcast.
     if session.query(PastBroadcast.id).filter(
+        PastBroadcast.platform == platform,
         PastBroadcast.user_id == stream.user_id, PastBroadcast.stream_id == stream.stream_id,
     ).first():
         return
     viewers_data = temp_info.viewers_data or {}
     recorded_login = temp_info.user_login or stream.user_login
     session.add(PastBroadcast(
+        platform=platform,
         channel_name=recorded_login,
         display_name=display_name_for_login(recorded_login, temp_info.user_login, temp_info.display_name)
         or display_name_for_login(recorded_login, stream.user_login, stream.user_display_name),
@@ -740,20 +783,7 @@ def toggle_user_setting(user_id, setting):
 
 
 def stream_from_twitch(channel_data):
-    viewers = channel_data["viewer_count"]
-    return StreamObject(
-        online=True,
-        timestamp_start=round(iso8601.parse_date(channel_data["started_at"]).timestamp()),
-        title=html.quote(channel_data["title"]),
-        category=html.quote(channel_data["game_name"]) or "Uncategorized",
-        viewers_str=format_number(viewers),
-        viewers_int=viewers,
-        thumbnail_url=channel_data["thumbnail_url"].replace("{width}", "1280").replace("{height}", "720"),
-        stream_id=channel_data["id"],
-        user_id=channel_data["user_id"],
-        user_login=channel_data["user_login"],
-        user_display_name=normalize_display_name(channel_data.get("user_name")),
-    )
+    return live_to_stream_object(parse_twitch_stream(channel_data))
 
 
 def add_last_update(text, user_id, user_lang):
