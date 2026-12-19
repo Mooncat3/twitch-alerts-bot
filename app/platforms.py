@@ -48,6 +48,14 @@ def platform_profile_url(platform, login):
     return PROFILE_URLS[normalize_platform(platform)].format(login)
 
 
+def channel_link_html(platform, login, label, *, online_marker=""):
+    """Channel link with the platform badge inside the anchor so the badge is clickable too."""
+    title = f"<b>{online_marker}{platform_badge(platform)} {_escape(label)}</b>"
+    if login:
+        return f"<a href='{platform_profile_url(platform, login)}'>{title}</a>"
+    return title
+
+
 def is_kick_url(url):
     host = (urlsplit(url).hostname or "").lower()
     return host == "kick.com" or host.endswith(".kick.com")

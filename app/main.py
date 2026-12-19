@@ -933,20 +933,20 @@ async def send_alerts(changes, loop):
                     for change_type in change_data:
                         if change_type == "go_online" and user_bin_list[1]:
                             answer = user_lang["stream_alert"].format(
-                                f"{platform_badge(platform)} {create_channel_link(streamer_id, True, **link_kwargs)}",
+                                create_channel_link(streamer_id, True, **link_kwargs),
                                 stream.title,
                                 stream.category
                             )
                         elif change_type == "change_category" and user_bin_list[0]:
                             answer = user_lang["category_alert"].format(
-                                f"{platform_badge(platform)} {create_channel_link(streamer_id, **link_kwargs)}",
+                                create_channel_link(streamer_id, **link_kwargs),
                                 stream.category,
                                 stream.title,
                                 viewers_and_duration
                             )
                         elif change_type == "change_stream_name" and user_bin_list[2]:
                             answer = user_lang["stream_name_alert"].format(
-                                f"{platform_badge(platform)} {create_channel_link(streamer_id, **link_kwargs)}",
+                                create_channel_link(streamer_id, **link_kwargs),
                                 stream.title,
                                 stream.category,
                                 viewers_and_duration

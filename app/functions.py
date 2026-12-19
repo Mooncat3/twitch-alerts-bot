@@ -20,8 +20,8 @@ from streamer_view import (
     streamer_account_key, streamer_label,
 )
 from platforms import (
-    KICK, TWITCH, live_to_stream_object, normalize_platform, parse_twitch_stream, platform_badge,
-    platform_profile_url, streamer_platform,
+    KICK, TWITCH, channel_link_html, live_to_stream_object, normalize_platform, parse_twitch_stream, platform_badge,
+    streamer_platform,
 )
 
 
@@ -443,7 +443,7 @@ def create_user_list(user_id, page=None, *, entries=None):
         link = create_channel_link(entry.profile_id, state.online if state is not None else None,
                                    platform=entry.platform)
         former = f" <i>({html.quote(former_label)}: {html.quote(', '.join(entry.former_names))})</i>" if entry.former_names else ""
-        result.append(f"\n{platform_badge(entry.platform)} {link}{former}{create_channel_postfix(entry.status_id, user_id)}")
+        result.append(f"\n{link}{former}{create_channel_postfix(entry.status_id, user_id)}")
     return result
 
 
@@ -706,10 +706,7 @@ def create_channel_link(streamer_id, is_online=None, *, label=None, platform=Non
     if platform is None:
         platform = stored_platform
     platform = normalize_platform(platform)
-    title = f"<b>{get_online(is_online)}{html.quote(label or display)}</b>"
-    if login:
-        return f"<a href='{platform_profile_url(platform, login)}'>{title}</a>"
-    return title
+    return channel_link_html(platform, login, label or display, online_marker=get_online(is_online))
 
 
 def create_vod_link(vod_id, user_lang):
