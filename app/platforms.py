@@ -11,8 +11,8 @@ KICK = "kick"
 PLATFORMS = (TWITCH, KICK)
 
 PLATFORM_BADGES = {
-    TWITCH: "🟣 Twitch",
-    KICK: "🟢 Kick",
+    TWITCH: "🟣",
+    KICK: "🟢",
 }
 
 DEFAULT_USER_PATTERNS = {
