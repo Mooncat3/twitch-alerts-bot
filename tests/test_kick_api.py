@@ -137,6 +137,17 @@ class PlatformParsingTests(unittest.TestCase):
         self.assertEqual(filter_channel_logins(["valid_slug", "valid-slug", "bad slug", "waytoolongusernameover25chars"], r"^[a-zA-Z0-9_-]{1,25}$"),
                          ["valid_slug", "valid-slug"])
 
+    def test_only_non_kick_previews_get_a_cache_buster_query(self):
+        from platforms import KICK, TWITCH, is_kick_url, preview_needs_cache_bust
+        self.assertTrue(is_kick_url("https://web.kick.com/api/v1/channels/1/thumbnail.jpeg"))
+        self.assertTrue(is_kick_url("https://kick.com/thumb.jpg"))
+        self.assertFalse(is_kick_url("https://static-cdn.jtvnw.net/previews-ttv/live_user_x-1280x720.jpg"))
+        self.assertFalse(preview_needs_cache_bust("https://web.kick.com/api/v1/channels/1/thumbnail.jpeg"))
+        self.assertFalse(preview_needs_cache_bust("https://example.com/thumb.jpg", KICK))
+        self.assertTrue(preview_needs_cache_bust("https://static-cdn.jtvnw.net/previews-ttv/live_user_x-1280x720.jpg"))
+        self.assertTrue(preview_needs_cache_bust("https://example.com/thumb.jpg", TWITCH))
+        self.assertTrue(preview_needs_cache_bust("https://example.com/thumb.jpg", None))
+
 
 if __name__ == "__main__":
     unittest.main()

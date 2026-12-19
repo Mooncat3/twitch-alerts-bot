@@ -3,6 +3,7 @@
 import html
 import re
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import iso8601
 
@@ -45,6 +46,18 @@ def platform_badge(platform):
 
 def platform_profile_url(platform, login):
     return PROFILE_URLS[normalize_platform(platform)].format(login)
+
+
+def is_kick_url(url):
+    host = (urlsplit(url).hostname or "").lower()
+    return host == "kick.com" or host.endswith(".kick.com")
+
+
+def preview_needs_cache_bust(url, platform=None):
+    """Twitch previews accept an extra cache-buster query; Kick's thumbnail endpoint rejects unknown params."""
+    if platform is not None:
+        return normalize_platform(platform) != KICK
+    return not is_kick_url(url)
 
 
 def filter_channel_logins(channels, pattern):

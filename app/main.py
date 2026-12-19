@@ -23,7 +23,7 @@ from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles
 from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
 from platforms import (
     KICK, TWITCH, filter_channel_logins, live_to_stream_object, platform_badge, platform_profile_url,
-    streamer_platform,
+    preview_needs_cache_bust, streamer_platform,
 )
 from kick_api import KickRequestError
 from platform_providers import KickProvider, TwitchProvider
@@ -872,12 +872,14 @@ async def updating_streamer_list(loop):
         session.close()
 
 
-async def download_stream_preview(url: str) -> bytes | None:
+async def download_stream_preview(url: str, *, platform=None) -> bytes | None:
     timeout = aiohttp.ClientTimeout(total=5)
+    # Twitch accepts a cache-buster, but Kick's thumbnail endpoint returns HTTP 400 for unknown query params.
+    params = {"t": get_timestamp_utc()} if preview_needs_cache_bust(url, platform) else None
     try:
         connector = aiohttp.TCPConnector(family=socket.AF_INET)
         async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            async with session.get(url, params={"t": get_timestamp_utc()}) as response:
+            async with session.get(url, params=params) as response:
                 if response.status != 200:
                     logging.warning("Stream preview download returned HTTP %s; sending text only", response.status)
                     return None
@@ -960,11 +962,11 @@ async def send_alerts(changes, loop):
                         notified.add(notification)
 
         if alerts:
-            loop.create_task(send_alert_batch(alerts, stream.thumbnail_url))
+            loop.create_task(send_alert_batch(alerts, stream.thumbnail_url, platform))
 
 
-async def send_alert_batch(alerts, thumbnail_url):
-    photo = await download_stream_preview(thumbnail_url) if thumbnail_url else None
+async def send_alert_batch(alerts, thumbnail_url, platform=None):
+    photo = await download_stream_preview(thumbnail_url, platform=platform) if thumbnail_url else None
     await asyncio.gather(*(send_alert(alert, photo) for alert in alerts))
 
 
