@@ -12,7 +12,9 @@ def normalize_display_name(value):
 
 def streamer_label(streamer, fallback=None, *, badge=False):
     label = normalize_display_name(streamer.display_name) or streamer.channel_name or fallback or streamer.id
-    return f"{platform_badge(streamer)} {label}" if badge else label
+    if not badge:
+        return label
+    return f"{platform_badge(getattr(streamer, 'platform', None))} {label}"
 
 
 def remember_previous_login(streamer, login, display_name):
@@ -149,6 +151,7 @@ def current_streamer_groups(followed, known_profiles=()):
             ids = tuple(row.id for row in members)
         if profile is not None:
             active.append(CurrentStreamerGroup(profile, ids))
+    active.sort(key=lambda group: (streamer_label(group.profile).casefold(), group.profile.id))
     return active
 
 

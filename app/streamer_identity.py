@@ -79,6 +79,30 @@ def current_streamer_groups_for_user(session, user_id=None):
     return current_streamer_groups(followed, known)
 
 
+def unfollow_streamer(session, user_id, streamer_id, platform=None):
+    """Remove this chat's follows for one account, matched by id and platform."""
+    requested_platform = normalize_platform(platform) if platform is not None else None
+    for group in current_streamer_groups_for_user(session, user_id):
+        if streamer_id not in group.streamer_ids:
+            continue
+        group_platform = normalize_platform(getattr(group.profile, "platform", None))
+        if requested_platform is not None and group_platform != requested_platform:
+            continue
+        # Only unfollow rows of this account's platform; never touch a same-named account elsewhere.
+        streamer_ids = tuple(
+            row_id for (row_id,) in session.query(Streamer.id).filter(
+                Streamer.id.in_(group.streamer_ids), Streamer.platform == group_platform,
+            )
+        )
+        if streamer_ids:
+            session.query(UserFollowing).filter(
+                UserFollowing.user_id == user_id, UserFollowing.streamer_id.in_(streamer_ids),
+            ).delete(synchronize_session=False)
+            session.commit()
+        return True
+    return False
+
+
 def related_streamer_profiles(session, streamers):
     identities = {account_identity(getattr(row, "platform", None), row.user_id) for row in streamers if row.user_id}
     if not identities:

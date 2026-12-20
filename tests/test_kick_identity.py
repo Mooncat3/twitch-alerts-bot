@@ -10,7 +10,7 @@ from models import Database, PastBroadcast, Streamer, User, UserFollowing
 from platforms import KICK, TWITCH
 from streamer_identity import (
     find_streamer_for_login, followed_streamers, history_groups_for_user, learn_live_streamer_ids,
-    new_streamer_for_login, notification_groups_for_user, sync_streamer_profiles,
+    new_streamer_for_login, notification_groups_for_user, sync_streamer_profiles, unfollow_streamer,
 )
 from streamer_view import current_streamer_groups, main_list_entries
 
@@ -96,6 +96,30 @@ class KickIdentityTests(unittest.TestCase):
             learn_live_streamer_ids(session, [(pending.id, "99", "new_slug")])
             session.commit()
             self.assertEqual((pending.user_id, pending.platform), ("99", "kick"))
+
+    def test_unfollow_respects_platform_for_same_username_and_same_numeric_id(self):
+        with self.db.get_session() as session:
+            session.add_all([
+                Streamer(id="t", platform=TWITCH, channel_name="shared", user_id="42"),
+                Streamer(id="k", platform=KICK, channel_name="shared", user_id="42"),
+                Streamer(id="other", platform=TWITCH, channel_name="someone", user_id="9"),
+                User(id="chat", reg_date=datetime(2025, 1, 1)),
+                UserFollowing(user_id="chat", streamer_id="t"),
+                UserFollowing(user_id="chat", streamer_id="k"),
+                UserFollowing(user_id="chat", streamer_id="other"),
+            ])
+            session.commit()
+
+            # Wrong platform for the chosen id must not remove either follow.
+            self.assertFalse(unfollow_streamer(session, "chat", "k", TWITCH))
+            self.assertEqual({f.streamer_id for f in session.query(UserFollowing).filter_by(user_id="chat")}, {"t", "k", "other"})
+
+            self.assertTrue(unfollow_streamer(session, "chat", "k", KICK))
+            self.assertEqual({f.streamer_id for f in session.query(UserFollowing).filter_by(user_id="chat")}, {"t", "other"})
+
+            # Legacy callbacks without a platform still remove the selected account only.
+            self.assertTrue(unfollow_streamer(session, "chat", "t"))
+            self.assertEqual({f.streamer_id for f in session.query(UserFollowing).filter_by(user_id="chat")}, {"other"})
 
     def test_main_list_entries_carry_platform_for_badges(self):
         rows = [SimpleNamespace(id="t", channel_name="a", user_id="1", display_name=None, platform=TWITCH,

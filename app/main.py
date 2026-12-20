@@ -19,7 +19,7 @@ import signal
 from models import *
 import asyncio
 from bot_credentials import CredentialsError
-from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles
+from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles, unfollow_streamer
 from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
 from platforms import (
     KICK, TWITCH, filter_channel_logins, live_to_stream_object, platform_badge, platform_profile_url,
@@ -305,8 +305,10 @@ async def delete_streamers(user_id, page, message_id):
         data_pattern="delete_streamers|{page}")
     for group in get_page(groups, page):
         profile = group.profile
-        paginator.add_before(InlineKeyboardButton(text=f"❌ {streamer_label(profile, badge=True)}",
-                                                  callback_data=f"delete|{profile.id}|{page}"))
+        paginator.add_before(InlineKeyboardButton(
+            text=f"❌ {streamer_label(profile, badge=True)}",
+            callback_data=f"delete|{profile.id}|{streamer_platform(profile)}|{page}",
+        ))
     paginator.add_after(create_back(user_lang))
     await edit(user_id, user_lang["delete_nicknames"], paginator, message_id=message_id)
 
@@ -387,14 +389,10 @@ async def open_settings(user_id, message_id):
 async def process_delete_commands(user_id, command, args, message_id):
     page = int(args[-1])
     if command == "delete":
+        # Buttons created before the platform argument existed only carry the id and page.
+        platform = args[1] if len(args) > 2 else None
         with db.get_session() as session:
-            for group in current_streamer_groups_for_user(session, user_id):
-                if args[0] in group.streamer_ids:
-                    session.query(UserFollowing).filter(
-                        UserFollowing.user_id == user_id, UserFollowing.streamer_id.in_(group.streamer_ids),
-                    ).delete(synchronize_session=False)
-                    session.commit()
-                    break
+            unfollow_streamer(session, user_id, args[0], platform)
     await delete_streamers(user_id, page, message_id)
 
 

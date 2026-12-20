@@ -10,8 +10,8 @@ from streamer_view import (
 )
 
 
-def streamer(row_id, login, twitch_id="42", *, display=None, current=True, last_seen=None):
-    return SimpleNamespace(id=row_id, channel_name=login, user_id=twitch_id, display_name=display,
+def streamer(row_id, login, twitch_id="42", *, display=None, current=True, last_seen=None, platform="twitch"):
+    return SimpleNamespace(id=row_id, platform=platform, channel_name=login, user_id=twitch_id, display_name=display,
                            login_current=current, last_seen=last_seen, previous_logins=None, previous_display_names=None)
 
 
@@ -19,6 +19,24 @@ class StreamerViewTests(unittest.TestCase):
     def test_label_prefers_display_name_and_falls_back_to_login(self):
         self.assertEqual(streamer_label(streamer("row", "the_login", display="TheDisplayName")), "TheDisplayName")
         self.assertEqual(streamer_label(streamer("row", "the_login", display="  ")), "the_login")
+
+    def test_badge_uses_each_streamers_own_platform(self):
+        self.assertTrue(streamer_label(streamer("t", "same_login", platform="twitch"), badge=True).startswith("🟣 "))
+        self.assertTrue(streamer_label(streamer("k", "same_login", platform="kick"), badge=True).startswith("🟢 "))
+        self.assertTrue(streamer_label(streamer("t", "t_login", platform="twitch"), badge=True).endswith(" t_login"))
+        self.assertTrue(streamer_label(streamer("k", "k_login", platform="kick"), badge=True).endswith(" k_login"))
+
+    def test_removal_groups_sort_alphabetically_case_insensitively_by_username(self):
+        rows = [
+            streamer("one", "zeta", "1"),
+            streamer("two", "Beta", "2", platform="kick"),
+            streamer("three", "alpha", "3", display="aardvark"),
+            streamer("four", "ALPHA", "4", display="Zulu"),
+        ]
+        groups = current_streamer_groups(rows)
+        self.assertEqual([group.profile.id for group in groups], ["three", "two", "one", "four"])
+        self.assertEqual([streamer_label(group.profile) for group in groups],
+                         ["aardvark", "Beta", "zeta", "Zulu"])
 
     def test_renamed_aliases_share_one_entry_with_current_profile_and_live_status(self):
         rows = [streamer("old", "old_login", current=False), streamer("new", "new_login", display="NewName")]
