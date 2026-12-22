@@ -1,9 +1,11 @@
 """Platform API providers. Twitch Helix and Kick Public API share one polling contract."""
 
+from dataclasses import replace
 from functools import partial
 
 from kick_api import (
-    KickTokenProvider, fetch_channels_by_user_id, fetch_channels_by_slug, fetch_livestreams_by_user_id, request_kick,
+    KickRequestError, KickTokenProvider, fetch_channels_by_user_id, fetch_channels_by_slug, fetch_livestreams_by_user_id,
+    fetch_users_by_id as fetch_kick_users_by_id, request_kick,
 )
 from platforms import KICK, TWITCH, LiveStream, parse_kick_livestream, parse_twitch_stream
 from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
@@ -78,29 +80,54 @@ class KickProvider:
             thumbnail_url=stream.get("thumbnail") or "",
         )
 
+    async def _fetch_display_names(self, account_ids):
+        """Map Kick user IDs to their current username (the display form of the channel slug)."""
+        if not account_ids:
+            return {}
+        try:
+            users = await fetch_kick_users_by_id(self.request, self._url("/users"), list(account_ids))
+        except KickRequestError:
+            # Slug changes still matter; keep syncing them when the optional username lookup fails.
+            return {}
+        names = {}
+        for user in users:
+            if not isinstance(user, dict):
+                continue
+            user_id = user.get("user_id")
+            name = user.get("name")
+            if user_id not in (None, "") and isinstance(name, str) and name.strip():
+                names[str(user_id)] = name.strip()
+        return names
+
     async def fetch_live(self, account_ids=(), logins=()):
         self._sync_config()
         live_by_id, live_by_login, profiles = [], [], []
         if logins:
             channels = await fetch_channels_by_slug(self.request, self._url("/channels"), list(logins))
-            live_by_slug, live_by_user_id = {}, {}
+            live_by_slug, live_by_user_id, channel_profiles = {}, {}, []
             for channel in channels:
                 account_id = channel.get("broadcaster_user_id")
                 slug = channel.get("slug")
                 if account_id in (None, "") or not slug:
                     continue
-                profiles.append((str(account_id), slug.lower(), None))
+                channel_profiles.append((str(account_id), slug.lower()))
                 if (channel.get("stream") or {}).get("is_live"):
                     live_by_slug[slug.lower()] = self._from_channel(channel)
                     live_by_user_id[str(account_id)] = slug.lower()
+            display_names = await self._fetch_display_names([account_id for account_id, _ in channel_profiles])
+            profiles.extend((account_id, slug, display_names.get(account_id))
+                            for account_id, slug in channel_profiles)
             if live_by_slug:
                 records = await fetch_livestreams_by_user_id(
                     self.request, self._url("/users/livestreams"),
                     [stream.user_id for stream in live_by_slug.values()],
                 )
                 for parsed in map(parse_kick_livestream, records):
-                    profiles.append((parsed.user_id, parsed.user_login, parsed.user_display_name))
+                    display = parsed.user_display_name or display_names.get(parsed.user_id)
+                    profiles.append((parsed.user_id, parsed.user_login, display))
                     if parsed.user_id in live_by_user_id:
+                        if display and not parsed.user_display_name:
+                            parsed = replace(parsed, user_display_name=display)
                         live_by_slug[live_by_user_id[parsed.user_id]] = parsed
                 live_by_login = list(live_by_slug.items())
         if account_ids:
@@ -115,6 +142,12 @@ class KickProvider:
 
     async def fetch_profiles(self, account_ids):
         self._sync_config()
-        channels = await fetch_channels_by_user_id(self.request, self._url("/channels"), list(account_ids))
-        return [(str(channel["broadcaster_user_id"]), channel["slug"].lower(), None)
+        account_ids = list(account_ids)
+        channels = await fetch_channels_by_user_id(self.request, self._url("/channels"), account_ids)
+        display_names = await self._fetch_display_names([
+            str(channel["broadcaster_user_id"]) for channel in channels
+            if channel.get("broadcaster_user_id") not in (None, "") and channel.get("slug")
+        ])
+        return [(str(channel["broadcaster_user_id"]), channel["slug"].lower(),
+                 display_names.get(str(channel["broadcaster_user_id"])))
                 for channel in channels if channel.get("broadcaster_user_id") not in (None, "") and channel.get("slug")]

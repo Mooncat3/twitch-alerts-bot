@@ -9,7 +9,7 @@ import orjson
 
 CHANNELS_LIMIT = 50
 LIVESTREAMS_LIMIT = 100
-USERS_LIMIT = 100
+USERS_LIMIT = 50
 
 
 class KickRequestError(Exception):
@@ -107,3 +107,8 @@ async def fetch_channels_by_slug(request, url, slugs):
 async def fetch_channels_by_user_id(request, url, user_ids):
     """GET /public/v1/channels by broadcaster_user_id (up to 50 IDs per request)."""
     return await _fetch_batches(request, url, "broadcaster_user_id", user_ids, limit=CHANNELS_LIMIT)
+
+
+async def fetch_users_by_id(request, url, user_ids):
+    """GET /public/v1/users by user ID (50 IDs per request, matching the channels limit)."""
+    return await _fetch_batches(request, url, "id", user_ids, limit=USERS_LIMIT)

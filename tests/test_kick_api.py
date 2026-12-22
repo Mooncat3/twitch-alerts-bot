@@ -8,7 +8,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from kick_api import (
     KickRequestError, KickTokenProvider, fetch_channels_by_slug, fetch_channels_by_user_id,
-    fetch_livestreams_by_user_id, request_kick,
+    fetch_livestreams_by_user_id, fetch_users_by_id, request_kick,
 )
 from platforms import (
     KICK, TWITCH, filter_channel_logins, live_to_stream_object, parse_kick_livestream, parse_twitch_stream,
@@ -100,12 +100,15 @@ class KickApiTests(unittest.IsolatedAsyncioTestCase):
         await fetch_channels_by_slug(request, "channels", [f"slug{n}" for n in range(51)] + ["x" * 26])
         await fetch_channels_by_user_id(request, "channels", [str(n) for n in range(1, 52)])
         await fetch_livestreams_by_user_id(request, "live", [str(n) for n in range(1, 102)])
+        await fetch_users_by_id(request, "users", [str(n) for n in range(1, 52)])
         self.assertEqual(len(calls[0][1]["slug"]), 50)
         self.assertEqual(calls[1][1]["slug"], ["slug50"])
         self.assertEqual(len(calls[2][1]["broadcaster_user_id"]), 50)
         self.assertEqual(calls[3][1]["broadcaster_user_id"], ["51"])
         self.assertEqual(len(calls[4][1]["user_id"]), 100)
         self.assertEqual(calls[5][1]["user_id"], ["101"])
+        self.assertEqual(len(calls[6][1]["id"]), 50)
+        self.assertEqual(calls[7][1]["id"], ["51"])
 
 
 class PlatformParsingTests(unittest.TestCase):
