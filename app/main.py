@@ -19,7 +19,8 @@ import signal
 from models import *
 import asyncio
 from bot_credentials import CredentialsError
-from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles, unfollow_streamer
+from streamer_identity import learn_live_streamer_ids, sync_streamer_profiles, tracked_streamer_counts, unfollow_streamer
+from streamer_view import format_tracked_channels
 from twitch_helix import fetch_live_streams, fetch_live_streams_by_login, fetch_users_by_id
 from platforms import (
     KICK, TWITCH, filter_channel_logins, live_to_stream_object, platform_badge, platform_profile_url,
@@ -704,9 +705,10 @@ async def stats_command(message):
             un_muted_users = session.query(User).filter(~User.mute_alerts).count()
 
             total_alerts = session.query(Stat.value).filter(Stat.name == "total_alerts").scalar() or 0
+            tracked_counts = tracked_streamer_counts(session)
 
             text = text.format(
-                len(get_followed_streamers()),
+                format_tracked_channels(tracked_counts),
                 total_users,
                 d,
                 muted_users,

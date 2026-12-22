@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 
-from platforms import normalize_platform, platform_account_key, platform_badge
+from platforms import KICK, TWITCH, normalize_platform, platform_account_key, platform_badge
 
 
 def normalize_display_name(value):
@@ -15,6 +15,14 @@ def streamer_label(streamer, fallback=None, *, badge=False):
     if not badge:
         return label
     return f"{platform_badge(getattr(streamer, 'platform', None))} {label}"
+
+
+def format_tracked_channels(counts):
+    """Render the tracked-channel total and its Twitch/Kick breakdown for the /stats message."""
+    total = counts.get(TWITCH, 0) + counts.get(KICK, 0)
+    return (f"{total}\n\n"
+            f"{platform_badge(TWITCH)} Twitch: {counts.get(TWITCH, 0)}\n"
+            f"{platform_badge(KICK)} Kick: {counts.get(KICK, 0)}")
 
 
 def remember_previous_login(streamer, login, display_name):

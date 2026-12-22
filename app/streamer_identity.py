@@ -6,7 +6,7 @@ from sqlalchemy import and_, or_
 
 from broadcast_history import group_broadcasts
 from models import PastBroadcast, Streamer, UserFollowing
-from platforms import TWITCH, normalize_platform
+from platforms import KICK, TWITCH, normalize_platform
 from streamer_schema import PENDING_STREAMER_PREFIX
 from streamer_view import (
     account_identity, apply_streamer_name, current_streamer_groups, notification_groups,
@@ -77,6 +77,15 @@ def current_streamer_groups_for_user(session, user_id=None):
         return []
     known = session.query(Streamer).filter(Streamer.user_id.is_not(None), Streamer.user_id != "").all()
     return current_streamer_groups(followed, known)
+
+
+def tracked_streamer_counts(session, user_id=None):
+    """Count currently tracked accounts per platform, ignoring former logins and retired aliases."""
+    counts = {TWITCH: 0, KICK: 0}
+    for group in current_streamer_groups_for_user(session, user_id):
+        platform = normalize_platform(getattr(group.profile, "platform", None))
+        counts[platform] = counts.get(platform, 0) + 1
+    return counts
 
 
 def unfollow_streamer(session, user_id, streamer_id, platform=None):

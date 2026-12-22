@@ -10,7 +10,8 @@ from models import Database, PastBroadcast, Streamer, User, UserFollowing
 from platforms import KICK, TWITCH
 from streamer_identity import (
     find_streamer_for_login, followed_streamers, history_groups_for_user, learn_live_streamer_ids,
-    new_streamer_for_login, notification_groups_for_user, sync_streamer_profiles, unfollow_streamer,
+    new_streamer_for_login, notification_groups_for_user, sync_streamer_profiles, tracked_streamer_counts,
+    unfollow_streamer,
 )
 from streamer_view import current_streamer_groups, main_list_entries
 
@@ -128,6 +129,31 @@ class KickIdentityTests(unittest.TestCase):
                                 login_current=True, last_seen=None, previous_logins=None, previous_display_names=None)]
         self.assertEqual({(entry.platform, entry.profile_id) for entry in main_list_entries(rows, {})},
                          {("twitch", "t"), ("kick", "k")})
+
+    def test_tracked_streamer_counts_only_current_accounts_split_by_platform(self):
+        with self.db.get_session() as session:
+            session.add_all([
+                # One Twitch account followed through an old and a new login row, plus a retired alias.
+                Streamer(id="twitch-current", platform=TWITCH, channel_name="new_login", user_id="42", login_current=True),
+                Streamer(id="twitch-alias", platform=TWITCH, channel_name="old_login", user_id="42", login_current=False),
+                Streamer(id="twitch-retired", platform=TWITCH, channel_name="gone", user_id="7", login_current=False),
+                Streamer(id="twitch-other", platform=TWITCH, channel_name="other", user_id="8"),
+                # Kick account with the same login and numeric ID stays distinct and counts separately.
+                Streamer(id="kick-shared", platform=KICK, channel_name="new_login", user_id="42", login_current=True),
+                Streamer(id="kick-other", platform=KICK, channel_name="dropped", user_id="99"),
+                User(id="chat", reg_date=datetime(2025, 1, 1)),
+                User(id="other_chat", reg_date=datetime(2025, 1, 1)),
+                UserFollowing(user_id="chat", streamer_id="twitch-current"),
+                UserFollowing(user_id="chat", streamer_id="twitch-alias"),
+                UserFollowing(user_id="chat", streamer_id="twitch-retired"),
+                UserFollowing(user_id="chat", streamer_id="kick-shared"),
+                UserFollowing(user_id="other_chat", streamer_id="twitch-other"),
+                UserFollowing(user_id="other_chat", streamer_id="kick-other"),
+            ])
+            session.commit()
+            self.assertEqual(tracked_streamer_counts(session), {TWITCH: 2, KICK: 2})
+            self.assertEqual(tracked_streamer_counts(session, "chat"), {TWITCH: 1, KICK: 1})
+            self.assertEqual(tracked_streamer_counts(session, "nobody"), {TWITCH: 0, KICK: 0})
 
 
 class KickMigrationTests(unittest.TestCase):

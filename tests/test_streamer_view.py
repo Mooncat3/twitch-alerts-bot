@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from streamer_view import (
-    MainListEntry, apply_streamer_name, current_streamer_groups, main_list_entries, notification_groups, streamer_label,
+    MainListEntry, apply_streamer_name, current_streamer_groups, format_tracked_channels, main_list_entries,
+    notification_groups, streamer_label,
 )
 
 
@@ -118,3 +119,8 @@ class StreamerViewTests(unittest.TestCase):
         rows = [streamer("first", "reused", "1"), streamer("second", "reused", "2"),
                 streamer("pending", "reused", None), streamer("pending_alias", "Reused", "")]
         self.assertEqual({entry.profile_id for entry in main_list_entries(rows, {})}, {"first", "second", "pending"})
+
+    def test_tracked_channel_breakdown_shows_total_and_each_platform(self):
+        self.assertEqual(format_tracked_channels({"twitch": 3, "kick": 2}),
+                         "5\n\n🟣 Twitch: 3\n🟢 Kick: 2")
+        self.assertEqual(format_tracked_channels({}), "0\n\n🟣 Twitch: 0\n🟢 Kick: 0")
