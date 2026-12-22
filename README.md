@@ -57,7 +57,7 @@ Streamer menus indicate the platform (🟣 Twitch / 🟢 Kick) and prefer the di
 
 Notification settings and the removal menu show one current entry per account. The bot polls that account by platform and ID, never by a known former login, and sends at most one alert per chat for it. An alert is enabled if any saved follow for that account enables it. Toggling changes only that option; choosing Unfollow removes that chat's follows for the account, not its profiles or broadcast history.
 
-Thumbnails are downloaded asynchronously before sending; if the download fails, the alert is sent as text only. VOD search is Twitch-only.
+Thumbnails are downloaded asynchronously before sending; if the download fails, the alert is sent as text only. VOD search works for both platforms: Twitch archives are looked up through Helix `/videos` by broadcast ID, while Kick VODs are found from the channel's public videos listing (Kick's public API has no VOD endpoint). A Kick VOD matches by broadcast UUID or closest stream start time and links to `https://kick.com/<channel>/videos/<uuid>`. The Kick videos URL template is configurable as `url_kick_videos` in the `config` table.
 
 `temp_stream_info` retains tracking snapshots when a streamer goes offline, is unfollowed, or starts another broadcast. Subscriptions to the same active broadcast share one tracking snapshot. Re-importing legacy tracking data fills missing fields on the existing `streamer_id` instead of inserting another copy. If that snapshot has no broadcast ID, live polling can attach it to the current broadcast when the saved sample times are compatible. The SQLite upgrade also guards against deleting a snapshot or reusing its row for a different broadcast.
 

@@ -87,6 +87,7 @@ class Config:
             self.url_token = config_data.get("url_token", "https://id.twitch.tv/oauth2/token")
             self.url_videos = config_data.get("url_videos", "https://api.twitch.tv/helix/videos")
             self.url_kick_api = config_data.get("url_kick_api", "https://api.kick.com/public/v1")
+            self.url_kick_videos = config_data.get("url_kick_videos", "https://kick.com/api/v2/channels/{slug}/videos")
             self.url_kick_token = config_data.get("url_kick_token", "https://id.kick.com/oauth/token")
             self.main_events = config_data.get("main_events", ["in_streamer_list"])
 

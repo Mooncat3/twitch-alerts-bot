@@ -21,7 +21,7 @@ from streamer_view import (
 )
 from platforms import (
     KICK, TWITCH, channel_link_html, live_to_stream_object, normalize_platform, parse_twitch_stream, platform_badge,
-    streamer_platform,
+    streamer_platform, vod_url,
 )
 
 
@@ -709,10 +709,13 @@ def create_channel_link(streamer_id, is_online=None, *, label=None, platform=Non
     return channel_link_html(platform, login, label or display, online_marker=get_online(is_online))
 
 
-def create_vod_link(vod_id, user_lang):
+def create_vod_link(vod_id, user_lang, *, platform=TWITCH, channel=None):
     if vod_id is None or str(vod_id) == "-1":
         return user_lang["vod_not_found"]
-    return f"<a href='https://twitch.tv/videos/{vod_id}'><b>🔗 {user_lang['link_to_vod']}</b></a>"
+    url = vod_url(platform, vod_id, channel)
+    if url is None:
+        return user_lang["vod_not_found"]
+    return f"<a href='{url}'><b>🔗 {user_lang['link_to_vod']}</b></a>"
 
 
 def archive_broadcast(session, temp_info, stream):

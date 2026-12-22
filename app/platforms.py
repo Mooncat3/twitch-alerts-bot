@@ -48,6 +48,15 @@ def platform_profile_url(platform, login):
     return PROFILE_URLS[normalize_platform(platform)].format(login)
 
 
+def vod_url(platform, vod_id, channel=None):
+    """Public watch URL for a VOD. Kick includes the channel slug in the path."""
+    if normalize_platform(platform) == KICK:
+        if not channel:
+            return None
+        return f"{platform_profile_url(KICK, channel)}/videos/{vod_id}"
+    return f"https://twitch.tv/videos/{vod_id}"
+
+
 def channel_link_html(platform, login, label, *, online_marker=""):
     """Channel link with the platform badge inside the anchor so the badge is clickable too."""
     title = f"<b>{online_marker}{platform_badge(platform)} {_escape(label)}</b>"

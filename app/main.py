@@ -28,6 +28,9 @@ from platforms import (
 )
 from kick_api import KickRequestError
 from platform_providers import KickProvider, TwitchProvider
+from vod_lookup import (
+    can_search_vod, fetch_kick_videos, fetch_twitch_videos, find_kick_vod, find_twitch_vod, kick_vod_slugs,
+)
 
 class IPv4OnlyAiohttpSession(AiohttpSession):
     def __init__(self, **kwargs: Any):
@@ -507,10 +510,24 @@ async def stream_titles(user_id, history_key, main_page, stream_page, titles_pag
 
 
 async def process_search_vod(user_id, history_key, main_page, stream_page, message_id):
-    stream_info = get_past_broadcast(get_broadcast_group(user_id, history_key), stream_page)
+    group = get_broadcast_group(user_id, history_key)
+    stream_info = get_past_broadcast(group, stream_page)
     if stream_info is not None:
-        await search_vod(stream_info)
+        login, previous_logins = vod_channel_info(group, stream_info)
+        await search_vod(stream_info, current_login=login, previous_logins=previous_logins)
     await open_past_broadcasts(user_id, history_key, main_page, stream_page, message_id)
+
+
+def vod_channel_info(group, stream_info):
+    """(login, previous_logins) for building/querying a VOD link, falling back to the recorded name."""
+    login, previous_logins = None, ()
+    if group is not None:
+        with db.get_session() as session:
+            streamer = session.get(Streamer, group.streamer_id)
+            if streamer is not None:
+                login = streamer.channel_name if streamer.login_current is not False else None
+                previous_logins = tuple(streamer.previous_logins or ())
+    return login or stream_info.channel_name, previous_logins
 
 
 async def choose_past_broadcast(user_id, page, message_id):
@@ -571,31 +588,38 @@ async def open_past_broadcasts(user_id, history_key, main_page, stream_page, mes
         format_number(stream_info.max_viewers),
         category_history,
     )
+    platform = get_broadcast_platform(group)
+    channel_login, _ = vod_channel_info(group, stream_info)
     if stream_info.vod_id:
-        text += f"\n\n{create_vod_link(stream_info.vod_id, user_lang)}"
-    elif (group.platform == TWITCH and stream_info.user_id and stream_info.stream_id):
+        text += f"\n\n{create_vod_link(stream_info.vod_id, user_lang, platform=platform, channel=channel_login)}"
+    elif can_search_vod(platform, stream_info, channel_login):
         paginator.add_before(InlineKeyboardButton(text=f"🔍 {user_lang['search_vod']}",
                                                   callback_data=f"search_vod|{history_key}|{main_page}|{stream_page}"))
     await edit(user_id, text, paginator, message_id=message_id, is_bold=False)
 
 
-async def search_vod(stream_info):
+async def search_vod(stream_info, current_login=None, previous_logins=()):
     if not stream_info.vod_id:
+        platform = streamer_platform(stream_info)
         result = None
-        user_id, stream_id = stream_info.user_id, stream_info.stream_id
         try:
             connector = aiohttp.TCPConnector(family=socket.AF_INET)
             async with aiohttp.ClientSession(connector=connector) as session:
-                session.headers.update(config.head)
-                params = {"type": "archive", "user_id": user_id}
-                async with session.get(config.url_videos, params=params) as response:
-                    if response.status == 200:
-                        data = (await response.json(loads=deserialize_func))["data"]
-                        for stream in data:
-                            if stream["stream_id"] == stream_id:
-                                result = stream["id"]
+                if platform == KICK:
+                    for slug in kick_vod_slugs(stream_info.channel_name, current_login, previous_logins):
+                        entries = await fetch_kick_videos(session, config.url_kick_videos, slug,
+                                                          loads=deserialize_func)
+                        if entries is not None:
+                            result = find_kick_vod(entries, stream_id=stream_info.stream_id,
+                                                   start_time=stream_info.start_time)
+                            if result:
                                 break
-        except all_exceptions:
+                else:
+                    session.headers.update(config.head)
+                    records = await fetch_twitch_videos(session, config.url_videos, stream_info.user_id,
+                                                        loads=deserialize_func)
+                    result = find_twitch_vod(records, stream_info.stream_id)
+        except (*all_exceptions, ValueError):
             pass
 
         session = db.get_session()
